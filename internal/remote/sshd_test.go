@@ -101,7 +101,7 @@ func fakeSSHClient(t *testing.T, answer string) (args string) {
 	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ip := "#!/bin/sh\ncase \"$*\" in\n'route get 100.64.0.1') echo 'local 100.64.0.1 dev lo table local src 100.64.0.1 uid 0';;\n" +
+	ip := "#!/bin/sh\ncase \"$*\" in\n'route get 100.64.0.1 ipproto 6 dport 2222') echo 'local 100.64.0.1 dev lo table local src 100.64.0.1 uid 0';;\n" +
 		"'route get '*) echo \"${3} via 10.0.0.1 dev eth0 src 10.0.0.2 uid 0\";;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte(ip), 0o755); err != nil {
 		t.Fatal(err)
