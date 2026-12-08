@@ -20,10 +20,20 @@ const (
 	AutoUpdatesTimer = StateDir + "/auto-updates-timer"
 )
 
+// autoUpdatesAPTConf also adds the repositories of Tailscale and cloudflared,
+// which unattended-upgrades leaves alone on its own: a server should get
+// their fixes too, such as Tailscale's post-quantum WireGuard handshake
+// (1.106). apt appends list entries from later files, so the distribution's
+// own origins stay.
 const autoUpdatesAPTConf = `// ` + "Managed by secure-setup" + `: install security updates automatically.
 // Remove this file (or run secure-setup undo) to switch that off again.
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
+// Tailscale and cloudflared from their makers' repositories, when present.
+Unattended-Upgrade::Origins-Pattern {
+	"origin=Tailscale";
+	"origin=cloudflared";
+};
 `
 
 // dnf 4 ships a timer whose service installs (dnf-automatic-install.timer).
@@ -58,9 +68,9 @@ echo "updates install by themselves ($timer)"
 
 // EnableAutoUpdates turns on the distribution's own unattended updates:
 // unattended-upgrades on Debian and Ubuntu, which installs security updates
-// every day, and dnf-automatic on Fedora and the RHEL family, which installs
-// all updates. For another package manager it changes nothing and returns
-// why in note.
+// and Tailscale and cloudflared every day, and dnf-automatic on Fedora and
+// the RHEL family, which installs all updates. For another package manager
+// it changes nothing and returns why in note.
 func EnableAutoUpdates(ctx context.Context, c Host, f *Facts, onLine func(string)) (note string, err error) {
 	switch f.PkgMgr {
 	case "apt-get":

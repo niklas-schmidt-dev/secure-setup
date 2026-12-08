@@ -328,6 +328,9 @@ func describe(p *plan.Plan) string {
 	}
 	fmt.Fprintf(&b, "  ping            %v\n", p.Firewall.AllowPing)
 	fmt.Fprintf(&b, "  sshd keys only  %v\n", p.SSH.Harden)
+	if p.PostQuantumOnly {
+		fmt.Fprintf(&b, "  key exchange    post-quantum only (sshd, tunnel and this connection)\n")
+	}
 	fmt.Fprintf(&b, "  system update   %v\n", p.UpdateSystem)
 	fmt.Fprintf(&b, "  auto updates    %v\n", p.AutoUpdates)
 	fmt.Fprintf(&b, "  reboot + check  %v\n", p.Reboot)

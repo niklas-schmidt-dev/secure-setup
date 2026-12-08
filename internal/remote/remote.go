@@ -99,8 +99,8 @@ if command -v nft >/dev/null 2>&1; then echo NFT=1; else echo NFT=0; fi
 if command -v tailscale >/dev/null 2>&1; then echo TAILSCALE=1; else echo TAILSCALE=0; fi
 if command -v docker >/dev/null 2>&1; then echo DOCKER=1; else echo DOCKER=0; fi
 sshd_bin=$(command -v sshd || echo /usr/sbin/sshd)
-printf 'SSHPORT=%s\n' "$("$sshd_bin" -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
-printf 'SSHPORTS=%s\n' "$("$sshd_bin" -T 2>/dev/null | awk '$1=="port"{printf "%s ", $2} $1=="listenaddress"{n=split($2,a,":"); printf "%s ", a[n]}')"
+printf 'SSHPORT=%s\n' "$("$sshd_bin" -T 2>/dev/null | awk 'tolower($1)=="port"{print $2; exit}')"
+printf 'SSHPORTS=%s\n' "$("$sshd_bin" -T 2>/dev/null | awk 'tolower($1)=="port"{printf "%s ", $2} tolower($1)=="listenaddress"{n=split($2,a,":"); printf "%s ", a[n]}')"
 printf 'WAN=%s\n' "$(ip -o -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
 printf 'WAN6=%s\n' "$(ip -o -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
 printf 'WANS=%s\n' "$({ ip -o -4 route show default; ip -o -6 route show default; } 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); break}}' | tr '\n' ' ')"

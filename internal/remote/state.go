@@ -41,6 +41,14 @@ type State struct {
 	Reboot     bool // the system asks for a reboot
 	// AutoUpdates: the unattended updates secure-setup sets up are on.
 	AutoUpdates bool
+
+	SSHDKex          []string // the key exchanges sshd offers, in its order
+	TailscaleVersion string   // "1.106.4", "" when not installed
+	Cloudflared      string   // cloudflared's version, "" when not installed
+	TunnelPQ         bool     // the tunnel service refuses a classical key exchange
+	// CryptoPolicy is the system crypto policy ("DEFAULT") where it has a
+	// PQ sub-policy (RHEL 9 and its rebuilds, Fedora), else "".
+	CryptoPolicy string
 }
 
 var stateScript = `
@@ -62,13 +70,20 @@ printf 'SYNC_RESULT=%s\n' "$(systemctl show -p Result --value ` + SyncUnit + `.s
 if [ -f ` + unitDir + TunnelUnit + `.service ]; then echo TUNNEL=1; fi
 if [ -f ` + dropInPath + ` ]; then echo HARDENED=1; fi
 sshd_bin=$(command -v sshd || echo /usr/sbin/sshd)
-printf 'SSHPORT=%s\n' "$("$sshd_bin" -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
-if command -v tailscale >/dev/null 2>&1; then echo TAILSCALE=1; fi
+printf 'SSHPORT=%s\n' "$("$sshd_bin" -T 2>/dev/null | awk 'tolower($1)=="port"{print $2; exit}')"
+printf 'SSHD_KEX=%s\n' "$("$sshd_bin" -T 2>/dev/null | awk 'tolower($1)=="kexalgorithms"{print $2; exit}')"
+if command -v tailscale >/dev/null 2>&1; then
+	echo TAILSCALE=1
+	printf 'TS_VERSION=%s\n' "$(tailscale version 2>/dev/null | head -n 1)"
+fi
+if command -v cloudflared >/dev/null 2>&1; then printf 'CLOUDFLARED=%s\n' "$(cloudflared --version 2>/dev/null | head -n 1)"; fi
+if grep -q -- '` + TunnelPostQuantumFlag + `' ` + unitDir + TunnelUnit + `.service 2>/dev/null; then echo TUNNEL_PQ=1; fi
+if [ -f /usr/share/crypto-policies/policies/modules/PQ.pmod ]; then printf 'CRYPTO_POLICY=%s\n' "$(update-crypto-policies --show 2>/dev/null)"; fi
 if [ -f /var/run/reboot-required ] || { command -v needs-restarting >/dev/null 2>&1 && ! needs-restarting -r >/dev/null 2>&1; }; then echo REBOOT=1; fi
 if ` + AutoUpdatesOnTest + `; then echo AUTO_UPDATES=1; fi
 `
 
-var stateKeys = []string{"HOSTNAME", "PRETTY", "TABLE", "RULE", "CF4", "CF6", "NFT_BOOT", "PERSISTED", "ROLLBACK_PENDING", "ROLLED_BACK", "SYNC_TIMER", "SYNC_RESULT", "TUNNEL", "HARDENED", "SSHPORT", "TAILSCALE", "REBOOT", "AUTO_UPDATES"}
+var stateKeys = []string{"HOSTNAME", "PRETTY", "TABLE", "RULE", "CF4", "CF6", "NFT_BOOT", "PERSISTED", "ROLLBACK_PENDING", "ROLLED_BACK", "SYNC_TIMER", "SYNC_RESULT", "TUNNEL", "HARDENED", "SSHPORT", "TAILSCALE", "REBOOT", "AUTO_UPDATES", "SSHD_KEX", "TS_VERSION", "CLOUDFLARED", "TUNNEL_PQ", "CRYPTO_POLICY"}
 
 // ReadState reads the State of the server in one round trip.
 func ReadState(ctx context.Context, c Host) (*State, error) {
@@ -89,20 +104,25 @@ func ReadState(ctx context.Context, c Host) (*State, error) {
 		return nil, fmt.Errorf("read the server's state: %w", err)
 	}
 	s := &State{
-		Hostname:        kv["HOSTNAME"],
-		PrettyName:      kv["PRETTY"],
-		TableLoaded:     kv["TABLE"] == "1",
-		NFTAtBoot:       kv["NFT_BOOT"] == "enabled",
-		Persisted:       kv["PERSISTED"] == "1",
-		RollbackPending: kv["ROLLBACK_PENDING"] == "1",
-		RolledBack:      kv["ROLLED_BACK"],
-		SyncTimer:       kv["SYNC_TIMER"] == "active",
-		SyncResult:      kv["SYNC_RESULT"],
-		TunnelUnit:      kv["TUNNEL"] == "1",
-		Hardened:        kv["HARDENED"] == "1",
-		Tailscale:       kv["TAILSCALE"] == "1",
-		Reboot:          kv["REBOOT"] == "1",
-		AutoUpdates:     kv["AUTO_UPDATES"] == "1",
+		Hostname:         kv["HOSTNAME"],
+		PrettyName:       kv["PRETTY"],
+		TableLoaded:      kv["TABLE"] == "1",
+		NFTAtBoot:        kv["NFT_BOOT"] == "enabled",
+		Persisted:        kv["PERSISTED"] == "1",
+		RollbackPending:  kv["ROLLBACK_PENDING"] == "1",
+		RolledBack:       kv["ROLLED_BACK"],
+		SyncTimer:        kv["SYNC_TIMER"] == "active",
+		SyncResult:       kv["SYNC_RESULT"],
+		TunnelUnit:       kv["TUNNEL"] == "1",
+		Hardened:         kv["HARDENED"] == "1",
+		Tailscale:        kv["TAILSCALE"] == "1",
+		Reboot:           kv["REBOOT"] == "1",
+		AutoUpdates:      kv["AUTO_UPDATES"] == "1",
+		SSHDKex:          strings.FieldsFunc(kv["SSHD_KEX"], func(r rune) bool { return r == ',' }),
+		TailscaleVersion: version(kv["TS_VERSION"]),
+		Cloudflared:      version(kv["CLOUDFLARED"]),
+		TunnelPQ:         kv["TUNNEL_PQ"] == "1",
+		CryptoPolicy:     kv["CRYPTO_POLICY"],
 	}
 	s.CloudflareV4, _ = strconv.Atoi(kv["CF4"])
 	s.CloudflareV6, _ = strconv.Atoi(kv["CF6"])
@@ -111,6 +131,37 @@ func ReadState(ctx context.Context, c Host) (*State, error) {
 	}
 	s.readRules(rules)
 	return s, nil
+}
+
+var versionRe = regexp.MustCompile(`\b\d+\.\d+\.\d+\b`)
+
+// version finds "2026.12.0" in "cloudflared version 2026.12.0 (built ...)".
+func version(s string) string { return versionRe.FindString(s) }
+
+// VersionAtLeast compares dotted version numbers such as "1.106.4" and
+// "1.106"; a missing part counts as 0, and an unreadable v as too old.
+func VersionAtLeast(v, min string) bool {
+	if v == "" {
+		return false
+	}
+	a, b := strings.Split(v, "."), strings.Split(min, ".")
+	for i := range max(len(a), len(b)) {
+		var x, y int
+		if i < len(a) {
+			n, err := strconv.Atoi(a[i])
+			if err != nil {
+				return false
+			}
+			x = n
+		}
+		if i < len(b) {
+			y, _ = strconv.Atoi(b[i])
+		}
+		if x != y {
+			return x > y
+		}
+	}
+	return true
 }
 
 // The rules of the input chain as `nft list chain` prints them. A set with

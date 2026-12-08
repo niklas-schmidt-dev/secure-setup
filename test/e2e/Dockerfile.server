@@ -1,5 +1,8 @@
 # Throwaway "VPS": Debian with systemd and sshd, used by test/e2e/run.sh.
-FROM debian:bookworm
+# Debian 12's OpenSSH 9.2 has no ML-KEM key exchange; build with
+# --build-arg DEBIAN=trixie (OpenSSH 10) for E2E_POST_QUANTUM=1.
+ARG DEBIAN=bookworm
+FROM debian:${DEBIAN}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends systemd systemd-sysv dbus openssh-server openssh-client iproute2 ca-certificates curl procps expect \

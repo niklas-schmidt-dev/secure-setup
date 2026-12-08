@@ -217,3 +217,34 @@ func TestParsePorts(t *testing.T) {
 		t.Error("empty input must give no ports")
 	}
 }
+
+// post_quantum_only lives in the sshd drop-in, so it needs the hardening;
+// a plan without it keeps loading in versions that do not know the field.
+func TestValidatePostQuantumOnly(t *testing.T) {
+	p := Default()
+	p.Server.Host = "203.0.113.10"
+	p.PostQuantumOnly = true
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	p.SSH.Harden = false
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "post_quantum_only needs ssh.harden") {
+		t.Fatalf("err %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "plan.json")
+	p = Default()
+	p.Server.Host = "203.0.113.10"
+	if err := p.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); strings.Contains(string(data), "post_quantum") {
+		t.Fatalf("a plan without the setting names it:\n%s", data)
+	}
+	p.PostQuantumOnly = true
+	if err := p.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if back, err := Load(path); err != nil || !back.PostQuantumOnly {
+		t.Fatalf("load: %v %+v", err, back)
+	}
+}

@@ -32,11 +32,19 @@ type Plan struct {
 	AutoUpdates bool `json:"auto_updates"`
 	// Reboot restarts the server at the end and checks that the lockdown
 	// comes back on its own.
-	Reboot    bool      `json:"reboot"`
-	Server    Server    `json:"server"`
-	Tailscale Tailscale `json:"tailscale"`
-	Firewall  Firewall  `json:"firewall"`
-	SSH       SSH       `json:"ssh"`
+	Reboot bool `json:"reboot"`
+	// PostQuantumOnly refuses key exchange without a post-quantum part
+	// wherever secure-setup sets one up: sshd keeps only the hybrid key
+	// exchanges it offers (ML-KEM or NTRU Prime paired with a classical
+	// one), cloudflared runs with --post-quantum, and a run over SSH stops
+	// before it changes anything when its own connection is not
+	// post-quantum. Off by default, because SSH clients without such a key
+	// exchange cannot log in any more.
+	PostQuantumOnly bool      `json:"post_quantum_only,omitempty"`
+	Server          Server    `json:"server"`
+	Tailscale       Tailscale `json:"tailscale"`
+	Firewall        Firewall  `json:"firewall"`
+	SSH             SSH       `json:"ssh"`
 }
 
 // Confirmation modes for a local run.
@@ -224,6 +232,9 @@ func (p *Plan) Validate() error {
 	}
 	if p.Firewall.RollbackSeconds < 30 || p.Firewall.RollbackSeconds > 900 {
 		errs = append(errs, fmt.Errorf("rollback window must be between 30 and 900 seconds, got %d", p.Firewall.RollbackSeconds))
+	}
+	if p.PostQuantumOnly && !p.SSH.Harden {
+		errs = append(errs, errors.New("post_quantum_only needs ssh.harden: the key exchange limit is part of the sshd drop-in that turns password login off"))
 	}
 	if p.Firewall.CloudflareTunnel && len(p.Firewall.WebPorts) > 0 {
 		errs = append(errs, errors.New("cloudflare_tunnel replaces web_ports: with a tunnel no web port is opened, so leave web_ports empty"))

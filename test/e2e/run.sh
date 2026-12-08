@@ -7,6 +7,9 @@
 # undo.
 # Usage: test/e2e/run.sh          (DOCKER_CONTEXT defaults to nas-docker)
 #        E2E_IPV6=1 test/e2e/run.sh    the same over the server's IPv6 addresses
+#        E2E_POST_QUANTUM=1 E2E_SERVER_IMAGE=secure-setup-e2e-server:trixie test/e2e/run.sh
+#            with post_quantum_only, against a server image built from
+#            Debian 13 (--build-arg DEBIAN=trixie), whose OpenSSH has ML-KEM
 set -eu
 cd "$(dirname "$0")/../.."
 ctx=${DOCKER_CONTEXT:-nas-docker}
@@ -24,6 +27,13 @@ echo "== build linux binary"
 bin=${E2E_BINARY:-/tmp/secure-setup-linux-amd64}
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$bin" .
 
+# Debian 12's OpenSSH (the default image) has no ML-KEM, so the run's own
+# connection is classical there; post_quantum_only needs a newer server.
+pq=${E2E_POST_QUANTUM:-0}
+image=${E2E_SERVER_IMAGE:-secure-setup-e2e-server}
+pqjson=false
+[ "$pq" = 1 ] && pqjson=true
+
 echo "== start server and client"
 # With E2E_IPV6=1 both networks also carry IPv6, and the run reaches the
 # server at those addresses only: the path of a server without public IPv4.
@@ -40,7 +50,7 @@ fi
 # Pinned names: a container restarted by its policy (the simulated reboot) can
 # otherwise get its two cards in the other order (Docker 28 or newer).
 ifname=com.docker.network.endpoint.ifname
-d run -d --name "$srv" --restart unless-stopped --privileged --hostname e2e-vps --network "name=$pub,driver-opt=$ifname=eth0" secure-setup-e2e-server >/dev/null
+d run -d --name "$srv" --restart unless-stopped --privileged --hostname e2e-vps --network "name=$pub,driver-opt=$ifname=eth0" "$image" >/dev/null
 d network connect --driver-opt "$ifname=eth1" "$prv" "$srv"
 d run -d --name "$cli" --network "$pub" secure-setup-e2e-client >/dev/null
 d network connect "$prv" "$cli"
@@ -70,6 +80,7 @@ d exec -i "$cli" sh -c 'cat > /root/plan.json' <<JSON
 {
   "update_system": true,
   "reboot": true,
+  "post_quantum_only": $pqjson,
   "server": {"host": "192.0.2.1", "port": 22, "user": "root", "key_path": "/root/.ssh/id_ed25519"},
   "tailscale": {"admin_interface": "eth1", "udp_port": 41641, "use_existing_network": true, "admin_address": "$prvip"},
   "firewall": {"web_ports": [443], "public_tcp_ports": [2525], "allow_ping": true, "tailnet_ports": [22, 8080], "rollback_seconds": 30, "cloudflare_sync": true},
@@ -110,7 +121,23 @@ d exec "$srv" sh -c 'systemctl is-enabled nftables' | grep -q enabled && echo " 
 d exec "$srv" systemctl is-active --quiet secure-setup-cloudflare-sync.timer && echo "   cloudflare sync timer active"
 d exec "$srv" systemctl is-active --quiet secure-setup-rollback.timer && fail "rollback timer still armed" || echo "   rollback timer cancelled"
 d exec "$srv" test -f /etc/ssh/sshd_config.d/00-secure-setup.conf && echo "   sshd drop-in present"
-d exec "$srv" sh -c 'sshd -T | grep -q "^passwordauthentication no"' && echo "   sshd password auth off"
+d exec "$srv" sh -c 'sshd -T | grep -qi "^passwordauthentication no"' && echo "   sshd password auth off"
+ssh_cli() { d exec "$cli" ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -i /root/.ssh/id_ed25519 "$@"; }
+if [ "$pq" = 1 ]; then
+	grep -q "key exchange mlkem768x25519-sha256: post-quantum" /tmp/e2e-run1.log || fail "run 1 did not report its post-quantum key exchange"
+	grep -q "sshd's effective policy: post-quantum key exchange only" /tmp/e2e-run1.log || fail "run 1 did not verify that sshd accepts post-quantum key exchange only"
+	kex=$(d exec "$srv" sh -c 'sshd -T' | awk 'tolower($1)=="kexalgorithms"{print $2}')
+	case ",$kex," in *,curve25519-sha256,* | *ecdh-sha2* | *diffie-hellman*) fail "sshd still offers classical key exchange: $kex" ;; esac
+	# A client that knows classical key exchange only is refused; the
+	# client image's OpenSSH 9.2 still gets in, with NTRU Prime.
+	if out=$(ssh_cli -o KexAlgorithms=curve25519-sha256 "root@$prvip" true 2>&1); then fail "a classical key exchange was accepted"; fi
+	echo "$out" | grep -q "no matching key exchange method" || fail "a classical client failed for another reason: $out"
+	ssh_cli -v "root@$prvip" true 2>&1 | grep -q "kex: algorithm: sntrup761x25519-sha512" || fail "OpenSSH 9.2 did not log in with NTRU Prime"
+	echo "   sshd: post-quantum key exchange only ($kex); a classical client is refused, OpenSSH 9.2 gets in with NTRU Prime"
+else
+	grep -q "key exchange curve25519-sha256 is not post-quantum: the server's sshd does not offer mlkem768x25519-sha256" /tmp/e2e-run1.log || fail "run 1 did not name its classical key exchange"
+	echo "   run 1 named its classical key exchange (this OpenSSH has no ML-KEM)"
+fi
 d exec "$srv" grep -q 'Managed by secure-setup' /etc/nftables.conf && echo "   /etc/nftables.conf persisted"
 d exec "$srv" test -f /etc/nftables.conf.secure-setup.bak && echo "   previous nftables.conf backed up"
 # Automatic updates (on by default): apt sees the setting, its timer runs,
@@ -119,6 +146,7 @@ grep -q "security updates install by themselves every day" /tmp/e2e-run1.log || 
 d exec "$srv" sh -c 'apt-config dump | grep -q "^APT::Periodic::Unattended-Upgrade \"1\";"' || fail "apt does not have unattended upgrades on"
 d exec "$srv" systemctl is-active --quiet apt-daily-upgrade.timer || fail "apt-daily-upgrade.timer is not running"
 d exec "$srv" unattended-upgrade --dry-run || fail "unattended-upgrade does not run with this configuration"
+d exec "$srv" sh -c 'apt-config dump | grep -q "Origins-Pattern:: \"origin=Tailscale\";"' || fail "unattended-upgrades leaves Tailscale's repository alone"
 echo "   automatic security updates on (unattended-upgrades)"
 
 echo "== status of the locked-down server"
@@ -131,6 +159,11 @@ grep -q "TCP 2525, open to the whole internet" /tmp/e2e-status.log || fail "stat
 grep -q "port 22, keys only" /tmp/e2e-status.log || fail "status does not show the sshd policy"
 grep -q "Updates *install by themselves" /tmp/e2e-status.log || fail "status does not show the automatic updates"
 grep -q "No problems found" /tmp/e2e-status.log || fail "status did not end with its verdict"
+if [ "$pq" = 1 ]; then
+	grep -q "Post-quantum     SSH: post-quantum key exchange only; this connection mlkem768x25519-sha256" /tmp/e2e-status.log || fail "status does not show the post-quantum-only sshd"
+else
+	grep -q "this connection curve25519-sha256" /tmp/e2e-status.log && grep -q "sshd offers NTRU Prime but no ML-KEM key exchange" /tmp/e2e-status.log || fail "status does not show what is missing for post-quantum SSH"
+fi
 d exec "$cli" secure-setup status --host "$prvip" --key /root/.ssh/id_ed25519 --json >/tmp/e2e-status.json 2>/dev/null || fail "status --json failed"
 grep -q '"ok": true' /tmp/e2e-status.json && grep -q '"admin_address": "'"$prvip"'"' /tmp/e2e-status.json || { cat /tmp/e2e-status.json; fail "status --json lacks the verdict or the admin address"; }
 # Something breaks: status names it and exits with 1.
@@ -173,6 +206,7 @@ d exec "$cli" secure-setup undo -f /root/plan.json --yes 2>&1 | sed 's/^/   /'
 d exec "$srv" nft list table inet secure_setup >/dev/null 2>&1 && fail "table still present after undo" || echo "   table removed"
 d exec "$cli" nc -z -w 5 "$pubip" 22 && echo "   public ssh open again"
 d exec "$srv" test -f /etc/ssh/sshd_config.d/00-secure-setup.conf && fail "sshd drop-in still present" || echo "   sshd drop-in removed"
+d exec "$srv" sh -c 'sshd -T' | grep -qi "^kexalgorithms .*curve25519-sha256" || fail "sshd's key exchanges are not back to its defaults"
 d exec "$srv" test -f /etc/apt/apt.conf.d/52secure-setup-auto-upgrades && fail "automatic updates still on after undo" || echo "   automatic updates switched off"
 d exec "$srv" systemctl is-enabled secure-setup-cloudflare-sync.timer >/dev/null 2>&1 && fail "sync timer still enabled" || echo "   sync timer removed"
 if d exec "$cli" secure-setup status --host "$pubip" --key /root/.ssh/id_ed25519 >/tmp/e2e-status-undone.log 2>&1; then cat /tmp/e2e-status-undone.log; fail "status sees a lockdown after undo"; fi

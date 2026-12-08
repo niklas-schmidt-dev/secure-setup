@@ -426,6 +426,9 @@ func (m *model) summary() string {
 	}
 	line("Ping", yesNo(p.Firewall.AllowPing))
 	line("Password login", map[bool]string{true: "disabled (keys only)", false: "unchanged"}[p.SSH.Harden])
+	if p.PostQuantumOnly {
+		line("Key exchange", "post-quantum only: sshd and the tunnel refuse classical key exchange (from the plan)")
+	}
 	line("System update", map[bool]string{true: "first, before anything is installed", false: "skipped"}[p.UpdateSystem])
 	line("Automatic updates", map[bool]string{true: "turned on", false: "unchanged"}[p.AutoUpdates])
 	line("Reboot", map[bool]string{true: "at the end, then check that everything comes back", false: "no"}[p.Reboot])
@@ -1028,7 +1031,11 @@ func Summary(p *plan.Plan, r *runner.Result) string {
 		public = r.PublicAddress
 	}
 	if r.Tunnel {
-		line("Web", "through the Cloudflare Tunnel; no web port is open. Route hostnames in the Cloudflare dashboard")
+		pq := ""
+		if p.PostQuantumOnly {
+			pq = " (post-quantum key exchange required)"
+		}
+		line("Web", "through the Cloudflare Tunnel"+pq+"; no web port is open. Route hostnames in the Cloudflare dashboard")
 	} else if len(r.WebPorts) > 0 {
 		where := ""
 		if public != "" {
@@ -1054,6 +1061,15 @@ func Summary(p *plan.Plan, r *runner.Result) string {
 		line("Password login", "disabled; keys only")
 	} else if r.HardenNote != "" {
 		warn("Password login", "unchanged: "+r.HardenNote)
+	}
+	switch {
+	case r.PostQuantumOnly:
+		line("Key exchange", "post-quantum only; sshd refuses classical key exchange")
+	case r.KeyExchange == "":
+	case sshx.IsPostQuantumKex(r.KeyExchange):
+		line("Key exchange", "post-quantum ("+r.KeyExchange+")")
+	default:
+		warn("Key exchange", r.KeyExchange+", not post-quantum: the server's OpenSSH has no ML-KEM (9.9 or later)")
 	}
 	switch {
 	case r.TailscaleSSH == "on":

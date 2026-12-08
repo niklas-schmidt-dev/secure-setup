@@ -64,10 +64,17 @@ jobs:
           # The remote run again, over the server's IPv6 addresses.
           - script: run.sh
             ipv6: "1"
+          # The remote run with post_quantum_only, against Debian 13, whose
+          # OpenSSH has ML-KEM.
+          - script: run.sh
+            debian: trixie
+            post_quantum: "1"
     env:
       DOCKER_CONTEXT: default
       E2E_SCRIPT: ${{ matrix.script }}
       E2E_IPV6: ${{ matrix.ipv6 }}
+      E2E_POST_QUANTUM: ${{ matrix.post_quantum }}
+      E2E_DEBIAN: ${{ matrix.debian || 'bookworm' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -77,6 +84,6 @@ jobs:
           go-version-file: go.mod
       - name: build the e2e images
         run: |
-          docker build -q -t secure-setup-e2e-server -f test/e2e/Dockerfile.server test/e2e
+          docker build -q -t secure-setup-e2e-server --build-arg DEBIAN="$E2E_DEBIAN" -f test/e2e/Dockerfile.server test/e2e
           docker build -q -t secure-setup-e2e-client -f test/e2e/Dockerfile.client test/e2e
       - run: test/e2e/"$E2E_SCRIPT"

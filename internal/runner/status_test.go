@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/niklas-schmidt-dev/secure-setup/internal/remote"
 )
 
 // statusHost prints the state lines of a server and answers the checks like
@@ -115,6 +117,115 @@ func TestReadStatus(t *testing.T) {
 		}
 		if !strings.Contains(st.Text(), "Problems:\n  - ") {
 			t.Errorf("%s: report does not list the problem:\n%s", name, st.Text())
+		}
+	}
+}
+
+// kexHost is a statusHost whose connection negotiated kex, as an SSH
+// connection from this computer reports it.
+type kexHost struct {
+	statusHost
+	kex string
+}
+
+func (h kexHost) KeyExchange() string { return h.kex }
+
+const openSSH10Kex = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521"
+
+// The report says per kind of connection how much is post-quantum, and gives
+// advice where an update would help, without calling that a lockdown problem.
+func TestStatusPostQuantum(t *testing.T) {
+	tunnel := func(lines []string) []string {
+		return append(without(lines, "RULE=ip"), "TUNNEL=1")
+	}
+	peers := `{"a":{"HostName":"laptop","LastProtocol":"wg-v1-ts-pqh-v1"},"b":{"HostName":"phone","Protocol":"wg-v1"},"c":{"HostName":"idle"}}`
+	for name, c := range map[string]struct {
+		lines     []string
+		kex       string
+		peers     string
+		want      []string // in the report
+		wantNotes []string // in the advice, in this order
+	}{
+		"current": {
+			lines: tunnel(append(lockedDown(), "SSHD_KEX="+openSSH10Kex, "TS_VERSION=1.106.4", "CLOUDFLARED=cloudflared version 2026.12.0 (built 2026-12-03-1500 UTC)")),
+			kex:   "mlkem768x25519-sha256", peers: peers,
+			want: []string{
+				"Post-quantum     SSH: post-quantum key exchange offered, classical still accepted; this connection mlkem768x25519-sha256",
+				"Tailscale 1.106.4: post-quantum handshake with 1 of 2 devices that connected lately",
+				"Tunnel: cloudflared 2026.12.0, post-quantum key exchange preferred",
+			},
+			wantNotes: []string{"1 of 2 devices connected without the post-quantum WireGuard handshake"},
+		},
+		"post_quantum_only": {
+			lines: tunnel(append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512", "TS_VERSION=1.106.4", "CLOUDFLARED=cloudflared version 2026.12.0", "TUNNEL_PQ=1")),
+			want:  []string{"SSH: post-quantum key exchange only", "none connected lately", "post-quantum key exchange required"},
+		},
+		"Ubuntu 24.04": {
+			lines: tunnel(append(lockedDown(), "SSHD_KEX=sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256", "TS_VERSION=1.104.7", "CLOUDFLARED=cloudflared version 2025.4.0")),
+			kex:   "curve25519-sha256",
+			want:  []string{"this connection curve25519-sha256", "Tailscale 1.104.7: no post-quantum handshake (1.106 and later have it)", "post-quantum key exchange over QUIC only"},
+			wantNotes: []string{
+				"sshd offers NTRU Prime but no ML-KEM key exchange",
+				"Tailscale 1.104.7 predates the post-quantum WireGuard handshake",
+				"cloudflared 2025.4.0 makes a post-quantum key exchange over QUIC only",
+			},
+		},
+		"old": {
+			lines:     append(lockedDown(), "SSHD_KEX=curve25519-sha256,ecdh-sha2-nistp256"),
+			want:      []string{"SSH: classical key exchange only"},
+			wantNotes: []string{"sshd offers no post-quantum key exchange"},
+		},
+		"Rocky 9": {
+			lines:     append(lockedDown(), "SSHD_KEX=curve25519-sha256,ecdh-sha2-nistp256", "CRYPTO_POLICY=DEFAULT"),
+			want:      []string{"SSH: classical key exchange only"},
+			wantNotes: []string{"the system crypto policy DEFAULT leaves ML-KEM out: `update-crypto-policies --set DEFAULT:PQ` and a restart of sshd add it"},
+		},
+		"Rocky 9 with the PQ policy": {
+			lines: append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,curve25519-sha256", "CRYPTO_POLICY=DEFAULT:PQ"),
+			want:  []string{"SSH: post-quantum key exchange offered"},
+		},
+	} {
+		h := goodHost()
+		h.tsPeers = c.peers
+		st, err := ReadStatus(context.Background(), kexHost{statusHost{h, c.lines}, c.kex})
+		if err != nil || !st.OK {
+			t.Fatalf("%s: post-quantum advice made a problem: %v %q", name, err, st.Problems)
+		}
+		text := st.Text()
+		for _, want := range c.want {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: report lacks %q:\n%s", name, want, text)
+			}
+		}
+		if len(st.PostQuantum.Notes) != len(c.wantNotes) {
+			t.Fatalf("%s: notes %q", name, st.PostQuantum.Notes)
+		}
+		for i, want := range c.wantNotes {
+			if !strings.Contains(st.PostQuantum.Notes[i], want) || !strings.Contains(text, "Post-quantum advice:\n") {
+				t.Errorf("%s: note %d is %q, want %q", name, i, st.PostQuantum.Notes[i], want)
+			}
+		}
+	}
+	// On the server itself there is no connection to report, and --json
+	// keeps an empty list.
+	st, _ := ReadStatus(context.Background(), statusHost{goodHost(), append(lockedDown(), "SSHD_KEX="+openSSH10Kex)})
+	data, _ := json.Marshal(st)
+	if st.PostQuantum.Connection != "" || strings.Contains(st.Text(), "this connection") || !strings.Contains(string(data), `"sshd":"offered"`) || !strings.Contains(string(data), `"notes":[]`) {
+		t.Fatalf("local status: %s\n%s", data, st.Text())
+	}
+}
+
+func TestVersionAtLeast(t *testing.T) {
+	for _, c := range []struct {
+		v, min string
+		want   bool
+	}{
+		{"1.106.4", "1.106", true}, {"1.106.0", "1.106", true}, {"1.105.9", "1.106", false},
+		{"1.2.3", "1.106", false}, {"2026.12.0", "2026.5", true}, {"2026.4.2", "2026.5", false},
+		{"2024.1.0", "2024.1", true}, {"", "1.0", false}, {"1.x.0", "1.0", false},
+	} {
+		if got := remote.VersionAtLeast(c.v, c.min); got != c.want {
+			t.Errorf("VersionAtLeast(%q, %q) = %v", c.v, c.min, got)
 		}
 	}
 }

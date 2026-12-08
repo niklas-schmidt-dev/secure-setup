@@ -7,38 +7,136 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/niklas-schmidt-dev/secure-setup/internal/remote"
+	"github.com/niklas-schmidt-dev/secure-setup/internal/sshx"
 )
 
 // Status is what `secure-setup status` reports: what the server shows of the
 // lockdown, and what is wrong with it. It is read from the server itself, so
 // it needs no plan and works for a server set up by an earlier version.
 type Status struct {
-	Hostname        string   `json:"hostname"`
-	System          string   `json:"system"`
-	OK              bool     `json:"ok"`
-	Problems        []string `json:"problems"`
-	FirewallLoaded  bool     `json:"firewall_loaded"`
-	EnabledAtBoot   bool     `json:"enabled_at_boot"`
-	RollbackPending bool     `json:"rollback_pending"`
-	RolledBack      string   `json:"rolled_back,omitempty"`
-	AdminInterface  string   `json:"admin_interface,omitempty"`
-	AdminAddress    string   `json:"admin_address,omitempty"`
-	AdminPorts      string   `json:"admin_ports,omitempty"`
-	WebPorts        string   `json:"web_ports,omitempty"`
-	PublicPorts     string   `json:"public_ports,omitempty"`
-	CloudflareV4    int      `json:"cloudflare_v4_ranges"`
-	CloudflareV6    int      `json:"cloudflare_v6_ranges"`
-	CloudflareSync  bool     `json:"cloudflare_refresh"`
-	Tunnel          string   `json:"tunnel,omitempty"` // "connected" or "not connected"
-	Tailscale       string   `json:"tailscale,omitempty"`
-	TailscaleIP     string   `json:"tailscale_ip,omitempty"`
-	TailscaleName   string   `json:"tailscale_name,omitempty"`
-	TailscaleSSH    bool     `json:"tailscale_ssh"`
-	KeysOnly        bool     `json:"sshd_keys_only"`
-	SSHPort         int      `json:"sshd_port"`
-	AutoUpdates     bool     `json:"automatic_updates"`
-	RebootRequired  bool     `json:"reboot_required"`
+	Hostname        string      `json:"hostname"`
+	System          string      `json:"system"`
+	OK              bool        `json:"ok"`
+	Problems        []string    `json:"problems"`
+	FirewallLoaded  bool        `json:"firewall_loaded"`
+	EnabledAtBoot   bool        `json:"enabled_at_boot"`
+	RollbackPending bool        `json:"rollback_pending"`
+	RolledBack      string      `json:"rolled_back,omitempty"`
+	AdminInterface  string      `json:"admin_interface,omitempty"`
+	AdminAddress    string      `json:"admin_address,omitempty"`
+	AdminPorts      string      `json:"admin_ports,omitempty"`
+	WebPorts        string      `json:"web_ports,omitempty"`
+	PublicPorts     string      `json:"public_ports,omitempty"`
+	CloudflareV4    int         `json:"cloudflare_v4_ranges"`
+	CloudflareV6    int         `json:"cloudflare_v6_ranges"`
+	CloudflareSync  bool        `json:"cloudflare_refresh"`
+	Tunnel          string      `json:"tunnel,omitempty"` // "connected" or "not connected"
+	Tailscale       string      `json:"tailscale,omitempty"`
+	TailscaleIP     string      `json:"tailscale_ip,omitempty"`
+	TailscaleName   string      `json:"tailscale_name,omitempty"`
+	TailscaleSSH    bool        `json:"tailscale_ssh"`
+	KeysOnly        bool        `json:"sshd_keys_only"`
+	SSHPort         int         `json:"sshd_port"`
+	AutoUpdates     bool        `json:"automatic_updates"`
+	RebootRequired  bool        `json:"reboot_required"`
+	PostQuantum     PostQuantum `json:"post_quantum"`
+}
+
+// PostQuantum tells how much of the server's traffic has a post-quantum key
+// exchange, which keeps a recording of it confidential once quantum
+// computers break the classical ones. Its notes are advice, not problems
+// of the lockdown.
+type PostQuantum struct {
+	// SSHD is "only" when sshd accepts post-quantum key exchange only,
+	// "offered" when it accepts classical ones too, "none" without any, and
+	// "unknown" when sshd did not say.
+	SSHD    string   `json:"sshd"`
+	SSHDKex []string `json:"sshd_kex"` // what sshd offers, in its order
+	// Connection is the key exchange of the connection status came over.
+	Connection       string `json:"connection_kex,omitempty"`
+	TailscaleVersion string `json:"tailscale_version,omitempty"`
+	// TailscalePeers counts the devices with a WireGuard session now or
+	// last time, TailscalePQPeers those whose handshake was post-quantum.
+	TailscalePeers   int      `json:"tailscale_peers"`
+	TailscalePQPeers int      `json:"tailscale_post_quantum_peers"`
+	Cloudflared      string   `json:"cloudflared_version,omitempty"`
+	TunnelRequired   bool     `json:"tunnel_post_quantum_required"`
+	Notes            []string `json:"notes"`
+}
+
+// The versions that make a post-quantum key exchange by themselves.
+const (
+	tailscalePQ       = "1.106"  // with peers on 1.106 or later
+	cloudflaredPQQUIC = "2024.1" // over QUIC
+	cloudflaredPQ     = "2026.5" // over HTTP/2 too
+)
+
+// readPostQuantum describes what s and ts show of post-quantum key exchange;
+// conn is the status connection's key exchange ("" on the server itself).
+func readPostQuantum(s *remote.State, ts *remote.TSStatus, conn string) PostQuantum {
+	pq := PostQuantum{SSHDKex: s.SSHDKex, Connection: conn, TailscaleVersion: s.TailscaleVersion, Cloudflared: s.Cloudflared, TunnelRequired: s.TunnelPQ, Notes: []string{}}
+	if pq.SSHDKex == nil {
+		pq.SSHDKex = []string{}
+	}
+	note := func(n string) { pq.Notes = append(pq.Notes, n) }
+	hybrid := 0
+	for _, k := range s.SSHDKex {
+		if sshx.IsPostQuantumKex(k) {
+			hybrid++
+		}
+	}
+	switch {
+	case len(s.SSHDKex) == 0:
+		pq.SSHD = "unknown"
+	case hybrid == 0:
+		pq.SSHD = "none"
+	case hybrid == len(s.SSHDKex):
+		pq.SSHD = "only"
+	default:
+		pq.SSHD = "offered"
+	}
+	switch {
+	case len(s.SSHDKex) == 0 || slices.Contains(s.SSHDKex, ssh.KeyExchangeMLKEM768X25519):
+	case s.CryptoPolicy != "" && !strings.Contains(s.CryptoPolicy, ":PQ"):
+		// RHEL 9 has ML-KEM in its OpenSSH, but its policy leaves it out.
+		note("sshd's key exchange is not post-quantum because the system crypto policy " + s.CryptoPolicy + " leaves ML-KEM out: `update-crypto-policies --set " + s.CryptoPolicy + ":PQ` and a restart of sshd add it")
+	case hybrid == 0:
+		note("sshd offers no post-quantum key exchange, so a recording of an SSH session could be decrypted once quantum computers break today's key exchange; OpenSSH 9.9 and later offer ML-KEM (Debian 13, Ubuntu 26.04, RHEL 10)")
+	default:
+		note("sshd offers NTRU Prime but no ML-KEM key exchange: plain ssh from OpenSSH 9.0 or later is post-quantum here, secure-setup's own connections are not. OpenSSH 9.9 or later adds ML-KEM (Debian 13, Ubuntu 26.04, RHEL 10)")
+	}
+	if ts != nil {
+		for _, n := range ts.Peer {
+			switch n.SessionProtocol() {
+			case "":
+			case remote.TSProtocolPQ:
+				pq.TailscalePeers++
+				pq.TailscalePQPeers++
+			default:
+				pq.TailscalePeers++
+			}
+		}
+	}
+	if v := s.TailscaleVersion; v != "" {
+		switch {
+		case !remote.VersionAtLeast(v, tailscalePQ):
+			note("Tailscale " + v + " predates the post-quantum WireGuard handshake; " + tailscalePQ + " and later have it (`tailscale update`)")
+		case pq.TailscalePQPeers < pq.TailscalePeers:
+			note(fmt.Sprintf("%d of %d devices connected without the post-quantum WireGuard handshake: it needs Tailscale %s or later on both ends", pq.TailscalePeers-pq.TailscalePQPeers, pq.TailscalePeers, tailscalePQ))
+		}
+	}
+	if v := s.Cloudflared; s.TunnelUnit && v != "" {
+		switch {
+		case !remote.VersionAtLeast(v, cloudflaredPQQUIC):
+			note("cloudflared " + v + " makes no post-quantum key exchange with Cloudflare; " + cloudflaredPQ + " and later make one over QUIC and HTTP/2")
+		case !remote.VersionAtLeast(v, cloudflaredPQ):
+			note("cloudflared " + v + " makes a post-quantum key exchange over QUIC only, not when it falls back to HTTP/2; " + cloudflaredPQ + " and later cover both")
+		}
+	}
+	return pq
 }
 
 // ReadStatus looks at host and lists what is wrong with its lockdown.
@@ -72,8 +170,10 @@ func ReadStatus(ctx context.Context, host remote.Host) (*Status, error) {
 	// nothing but the tailnet.
 	onTailscale := s.Tailscale && s.AdminAddress == "" && (s.AdminInterface != "" || !s.TableLoaded)
 	admin := s.AdminAddress
+	var ts *remote.TSStatus
 	if s.Tailscale {
-		if ts, err := remote.TailscaleStatus(ctx, host); err == nil {
+		var err error
+		if ts, err = remote.TailscaleStatus(ctx, host); err == nil {
 			st.Tailscale = remote.Printable(ts.BackendState)
 			st.TailscaleName = remote.Printable(strings.TrimSuffix(ts.Self.DNSName, "."))
 			for _, ip := range ts.Self.TailscaleIPs {
@@ -87,6 +187,11 @@ func ReadStatus(ctx context.Context, host remote.Host) (*Status, error) {
 			admin = st.TailscaleIP
 		}
 	}
+	conn := ""
+	if c, ok := host.(interface{ KeyExchange() string }); ok {
+		conn = c.KeyExchange()
+	}
+	st.PostQuantum = readPostQuantum(s, ts, conn)
 	if !s.TableLoaded && !s.Persisted && !s.Hardened && !s.TunnelUnit {
 		st.Problems = append(st.Problems, "nothing of secure-setup is in place on this server")
 		return st, nil
@@ -199,14 +304,61 @@ func (st *Status) Text() string {
 	if st.RebootRequired {
 		line("Reboot", "needed to finish a system update")
 	}
+	st.PostQuantum.lines(line, st.Tunnel != "")
 	b.WriteString("\n")
 	if st.OK {
 		b.WriteString("No problems found.\n")
-		return b.String()
+	} else {
+		b.WriteString("Problems:\n")
+		for _, p := range st.Problems {
+			fmt.Fprintf(&b, "  - %s\n", Printable(p))
+		}
 	}
-	b.WriteString("Problems:\n")
-	for _, p := range st.Problems {
-		fmt.Fprintf(&b, "  - %s\n", Printable(p))
+	if len(st.PostQuantum.Notes) > 0 {
+		b.WriteString("\nPost-quantum advice:\n")
+		for _, n := range st.PostQuantum.Notes {
+			fmt.Fprintf(&b, "  - %s\n", Printable(n))
+		}
 	}
 	return b.String()
+}
+
+// lines adds the report's post-quantum lines, one per kind of connection.
+func (pq PostQuantum) lines(line func(k, v string), tunnel bool) {
+	v := "SSH: " + map[string]string{
+		"only":    "post-quantum key exchange only",
+		"offered": "post-quantum key exchange offered, classical still accepted",
+		"none":    "classical key exchange only",
+		"unknown": "key exchange unknown",
+	}[pq.SSHD]
+	if pq.Connection != "" {
+		v += "; this connection " + pq.Connection
+	}
+	line("Post-quantum", v)
+	if pq.TailscaleVersion != "" {
+		v := "Tailscale " + pq.TailscaleVersion + ": "
+		switch {
+		case !remote.VersionAtLeast(pq.TailscaleVersion, tailscalePQ):
+			v += "no post-quantum handshake (" + tailscalePQ + " and later have it)"
+		case pq.TailscalePeers == 0:
+			v += "post-quantum handshake with devices on " + tailscalePQ + " or later; none connected lately"
+		default:
+			v += fmt.Sprintf("post-quantum handshake with %d of %d devices that connected lately", pq.TailscalePQPeers, pq.TailscalePeers)
+		}
+		line("", v)
+	}
+	if tunnel && pq.Cloudflared != "" {
+		v := "Tunnel: cloudflared " + pq.Cloudflared + ", "
+		switch {
+		case pq.TunnelRequired:
+			v += "post-quantum key exchange required"
+		case !remote.VersionAtLeast(pq.Cloudflared, cloudflaredPQQUIC):
+			v += "classical key exchange"
+		case !remote.VersionAtLeast(pq.Cloudflared, cloudflaredPQ):
+			v += "post-quantum key exchange over QUIC only"
+		default:
+			v += "post-quantum key exchange preferred"
+		}
+		line("", v)
+	}
 }

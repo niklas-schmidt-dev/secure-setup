@@ -15,6 +15,9 @@ const (
 	// another cloudflared on the machine may hold.
 	tunnelPort    = "20290"
 	tunnelMetrics = "127.0.0.1:" + tunnelPort
+	// TunnelPostQuantumFlag makes cloudflared refuse a connection to
+	// Cloudflare without a post-quantum key exchange.
+	TunnelPostQuantumFlag = "--post-quantum"
 )
 
 // tunnelReady is a shell function that succeeds when this unit's cloudflared
@@ -47,8 +50,8 @@ func InstallCloudflared(ctx context.Context, c Host, f *Facts, onLine func(strin
 	if err := ensureCurl(ctx, c, f, onLine); err != nil {
 		return err
 	}
-	if _, err := c.Output(ctx, "command -v cloudflared"); err == nil {
-		onLine("cloudflared already installed")
+	if v, err := c.Output(ctx, "command -v cloudflared >/dev/null && cloudflared --version"); err == nil {
+		onLine("cloudflared already installed: " + strings.SplitN(v, "\n", 2)[0])
 		return nil
 	}
 	var script string
@@ -90,7 +93,13 @@ func orNone(s string) string {
 // is given (or already stored, on a rerun) and waits until it has a
 // connection to Cloudflare. The token only ever lives in a 0600 file that
 // cloudflared reads with --token-file, never on a command line.
-func SetupTunnel(ctx context.Context, c Host, token string, onLine func(string)) error {
+//
+// cloudflared prefers a post-quantum key exchange with Cloudflare on its
+// own (over QUIC since 2024.1, over HTTP/2 too since 2026.5) and falls
+// back to a classical one when that fails. pqOnly runs it with
+// --post-quantum, which refuses the fallback: the tunnel stays down rather
+// than connecting without a post-quantum key exchange.
+func SetupTunnel(ctx context.Context, c Host, token string, pqOnly bool, onLine func(string)) error {
 	if token != "" {
 		if err := c.WriteFile(ctx, TunnelTokenPath, []byte(strings.TrimSpace(token)+"\n"), "0600"); err != nil {
 			return err
@@ -104,19 +113,24 @@ func SetupTunnel(ctx context.Context, c Host, token string, onLine func(string))
 	if err != nil || !exePathRe.MatchString(bin) {
 		return fmt.Errorf("cloudflared not found at a usable path (%q)", bin)
 	}
+	run := "run"
+	if pqOnly {
+		run += " " + TunnelPostQuantumFlag
+		onLine("cloudflared must use a post-quantum key exchange (" + TunnelPostQuantumFlag + ")")
+	}
 	unit := fmt.Sprintf(`[Unit]
 Description=secure-setup: Cloudflare Tunnel
 Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStart=%s --no-autoupdate tunnel --metrics %s run --token-file %s
+ExecStart=%s --no-autoupdate tunnel --metrics %s %s --token-file %s
 Restart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-`, bin, tunnelMetrics, TunnelTokenPath)
+`, bin, tunnelMetrics, run, TunnelTokenPath)
 	if err := c.WriteFile(ctx, unitDir+TunnelUnit+".service", []byte(unit), "0644"); err != nil {
 		return err
 	}

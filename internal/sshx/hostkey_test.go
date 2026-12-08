@@ -35,6 +35,13 @@ func (s *testServer) got() []string {
 
 func startServer(t *testing.T, hostKey ssh.Signer, more ...ssh.Signer) *testServer {
 	t.Helper()
+	return startServerWith(t, nil, hostKey, more...)
+}
+
+// startServerWith is startServer with a chance to change the server's
+// configuration, such as the key exchanges it offers.
+func startServerWith(t *testing.T, tweak func(*ssh.ServerConfig), hostKey ssh.Signer, more ...ssh.Signer) *testServer {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +62,9 @@ func startServer(t *testing.T, hostKey ssh.Signer, more ...ssh.Signer) *testServ
 	cfg.AddHostKey(hostKey)
 	for _, k := range more {
 		cfg.AddHostKey(k)
+	}
+	if tweak != nil {
+		tweak(cfg)
 	}
 	go func() {
 		for {

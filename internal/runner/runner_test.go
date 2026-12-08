@@ -323,6 +323,7 @@ func TestTailnetAddr(t *testing.T) {
 type lockdownHost struct {
 	fakeHost
 	table, enabled, tsState, tsSSH, passwords string
+	tsPeers                                   string // the "Peer" object of tailscale status, "" for none
 	tunnelDown                                bool
 	written                                   map[string]string
 }
@@ -337,6 +338,9 @@ func (h *lockdownHost) Output(_ context.Context, cmd string) (string, error) {
 	case strings.HasPrefix(cmd, "systemctl is-enabled nftables"):
 		return h.enabled, nil
 	case cmd == "tailscale status --json":
+		if h.tsPeers != "" {
+			return `{"BackendState":"` + h.tsState + `","Peer":` + h.tsPeers + `}`, nil
+		}
 		return `{"BackendState":"` + h.tsState + `"}`, nil
 	case cmd == "tailscale debug prefs":
 		return `{"RunSSH": ` + h.tsSSH + `}`, nil
@@ -591,4 +595,44 @@ func TestPublicPortsNeverOpenSSH(t *testing.T) {
 
 func before(steps []string, a, b string) bool {
 	return slices.Index(steps, a) >= 0 && slices.Index(steps, a) < slices.Index(steps, b)
+}
+
+// A run over SSH says whether its own connection is post-quantum. A
+// post_quantum_only plan stops there before anything changes, and a tunnel
+// token about to cross a classical connection is pointed out.
+func TestCheckKeyExchange(t *testing.T) {
+	for name, c := range map[string]struct {
+		kex           string
+		pqOnly, token bool
+		wantErr       bool
+		want          string
+		kind          EventKind
+	}{
+		"post-quantum":                    {kex: "mlkem768x25519-sha256", want: "key exchange mlkem768x25519-sha256: post-quantum", kind: Log},
+		"post-quantum, post_quantum_only": {kex: "mlkem768x25519-sha256", pqOnly: true, want: "post-quantum", kind: Log},
+		"classical":                       {kex: "curve25519-sha256", want: "curve25519-sha256 is not post-quantum: the server's sshd does not offer mlkem768x25519-sha256", kind: Log},
+		"classical with a tunnel token":   {kex: "curve25519-sha256", token: true, want: "The Cloudflare Tunnel token crosses this connection", kind: Attention},
+		"classical, post_quantum_only":    {kex: "curve25519-sha256", pqOnly: true, token: true, wantErr: true},
+	} {
+		p := plan.Default()
+		p.PostQuantumOnly = c.pqOnly
+		if c.token {
+			p.Firewall.CloudflareTunnel, p.Firewall.TunnelToken, p.Firewall.WebPorts = true, "eyJhIjoiYiJ9-token", nil
+		}
+		var got []Event
+		r := New(Options{Plan: &p, Report: func(e Event) { got = append(got, e) }})
+		err := r.checkKeyExchange(c.kex, func(s string) { got = append(got, Event{Kind: Log, Text: s}) })
+		if c.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "post_quantum_only needs") || !strings.Contains(err.Error(), "Nothing has changed yet") {
+				t.Errorf("%s: err %v", name, err)
+			}
+			continue
+		}
+		if err != nil || len(got) != 1 || got[0].Kind != c.kind || !strings.Contains(got[0].Text, c.want) {
+			t.Errorf("%s: err %v, events %+v", name, err, got)
+		}
+		if r.result.KeyExchange != c.kex {
+			t.Errorf("%s: result key exchange %q", name, r.result.KeyExchange)
+		}
+	}
 }

@@ -146,6 +146,15 @@ func (r *Runner) hereDetect(ctx context.Context, log func(string)) error {
 	if f.PkgMgr == "" {
 		return errors.New("no supported package manager found (apt-get, dnf, yum, pacman, zypper)")
 	}
+	// Checked before anything changes, as a run over SSH does with its
+	// own connection.
+	if p.PostQuantumOnly {
+		kex, err := remote.PostQuantumSSHD(ctx, r.local)
+		if err != nil {
+			return err
+		}
+		log("sshd offers post-quantum key exchange: " + strings.Join(kex, ", "))
+	}
 	if r.o.Unattended && !p.Tailscale.UseExisting && p.Tailscale.AuthKey == "" && f.TailscaleState != "Running" {
 		return errors.New("an unattended run cannot join the tailnet with a login link: nobody is there to open it, and anyone who reads the pending link could add this machine to their own tailnet. Set TS_AUTHKEY, or run `secure-setup here` in a terminal")
 	}
@@ -296,7 +305,7 @@ func (r *Runner) hereCheckPath(ctx context.Context, log func(string)) error {
 }
 
 func (r *Runner) hereHardenSSH(ctx context.Context, log func(string)) error {
-	prev, err := remote.HardenSSHD(ctx, r.local, log)
+	prev, err := remote.HardenSSHD(ctx, r.local, r.o.Plan.PostQuantumOnly, log)
 	r.sshdPrev = prev
 	if err != nil {
 		_ = remote.RestoreSSHD(ctx, r.local, prev, log)
@@ -325,10 +334,11 @@ func (r *Runner) hereHardenSSH(ctx context.Context, log func(string)) error {
 		}
 	}
 	log("sshd reloaded with password login off")
-	if err := verifyKeysOnly(ctx, r.local, r.o.Plan.Server.User, r.result.AdminAddress, r.facts.SSHPort, r.sshdPrev, log); err != nil {
+	if err := verifyHardening(ctx, r.local, r.o.Plan, r.result.AdminAddress, r.facts.SSHPort, r.sshdPrev, log); err != nil {
 		return err
 	}
 	r.result.Hardened = true
+	r.result.PostQuantumOnly = r.o.Plan.PostQuantumOnly
 	return nil
 }
 
