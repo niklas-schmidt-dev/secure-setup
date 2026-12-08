@@ -312,7 +312,9 @@ func (r *Runner) hereHardenSSH(ctx context.Context, log func(string)) error {
 	prev, err := remote.HardenSSHD(ctx, r.local, r.o.Plan.PostQuantumOnly, log)
 	r.sshdPrev = prev
 	if err != nil {
-		_ = restoreSSHD(r.local, prev, log)
+		if !remote.SSHDUnchanged(err) {
+			_ = restoreSSHD(r.local, prev, log)
+		}
 		return err
 	}
 	// sshd -t ran before the reload; make sure the daemon is still there.

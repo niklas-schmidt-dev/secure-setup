@@ -85,22 +85,36 @@ systemctl reload-or-restart ssh 2>/dev/null || systemctl reload-or-restart sshd
 "$sshd_bin" -T 2>/dev/null | awk 'tolower($1)=="passwordauthentication"||tolower($1)=="permitrootlogin"||tolower($1)=="kbdinteractiveauthentication"{print "sshd: "tolower($1)" "$2}'
 `
 
+// unchangedError is a HardenSSHD error from before it wrote anything.
+type unchangedError struct{ error }
+
+func (e unchangedError) Unwrap() error { return e.error }
+
+// SSHDUnchanged reports whether err came from HardenSSHD before it wrote
+// anything. There is nothing to restore then, and its prev may not be what
+// the server has: restoring it could delete an earlier run's drop-in.
+func SSHDUnchanged(err error) bool {
+	var u unchangedError
+	return errors.As(err, &u)
+}
+
 // HardenSSHD installs the key-only drop-in and reloads sshd. It only
 // tightens: a stricter PermitRootLogin already in effect is kept. With
 // pqOnly the drop-in also limits key exchange to the post-quantum ones sshd
 // offers. prev is the drop-in an earlier run left behind ("" if there was
-// none); pass it to RestoreSSHD to undo only this run's change.
+// none); pass it to RestoreSSHD to undo only this run's change, unless
+// SSHDUnchanged(err).
 func HardenSSHD(ctx context.Context, c Host, pqOnly bool, onLine func(string)) (prev string, err error) {
 	old, err := c.Output(ctx, "if [ -f "+dropInPath+" ]; then echo present; cat "+dropInPath+"; fi")
 	if err != nil {
-		return "", fmt.Errorf("read the current sshd drop-in: %w", err)
+		return "", unchangedError{fmt.Errorf("read the current sshd drop-in: %w", err)}
 	}
 	if rest, ok := strings.CutPrefix(old, "present\n"); ok {
 		prev = rest
 	}
 	cur, err := c.Output(ctx, `sshd_bin=$(command -v sshd || echo /usr/sbin/sshd); "$sshd_bin" -T 2>/dev/null | awk 'tolower($1)=="permitrootlogin"{print $2; exit}'`)
 	if err != nil {
-		return prev, fmt.Errorf("read the current sshd policy: %w", err)
+		return prev, unchangedError{fmt.Errorf("read the current sshd policy: %w", err)}
 	}
 	conf := asset("sshd-hardening.conf")
 	switch cur = strings.TrimSpace(cur); cur {
@@ -111,7 +125,7 @@ func HardenSSHD(ctx context.Context, c Host, pqOnly bool, onLine func(string)) (
 	if pqOnly {
 		keep, err := PostQuantumSSHD(ctx, c)
 		if err != nil {
-			return prev, err
+			return prev, unchangedError{err}
 		}
 		conf += "# post_quantum_only: no key exchange without a post-quantum part.\nKexAlgorithms " + strings.Join(keep, ",") + "\n"
 		onLine("key exchange limited to " + strings.Join(keep, ", "))
@@ -192,6 +206,75 @@ func VerifyPostQuantumSSHD(ctx context.Context, c Host) error {
 		return fmt.Errorf("sshd still offers key exchange without a post-quantum part (%s); a KexAlgorithms line in /etc/ssh/sshd_config before its Include overrides the drop-in", strings.Join(classical, ", "))
 	}
 	return nil
+}
+
+// SSHDClassicalKex asks the running sshd on laddr:port for a key exchange
+// without a post-quantum part and names the one it takes, or returns ""
+// when it takes none. The question comes from the server itself, with its
+// own OpenSSH client: that client speaks every key exchange OpenSSH has,
+// and the connection never leaves the server, so nobody on the network can
+// answer in sshd's place; over SSH, c is the run's authenticated session.
+// Unlike sshd -T, this sees options given on sshd's command line.
+func SSHDClassicalKex(ctx context.Context, c Host, laddr string, port int) (string, error) {
+	out, err := c.Output(ctx, "ssh -Q kex")
+	if err != nil {
+		return "", fmt.Errorf("the server's ssh client (openssh-client) is needed to ask its running sshd: %w", err)
+	}
+	var classical []string
+	for _, k := range strings.Fields(out) {
+		// A hybrid that IsPostQuantumKex does not know yet is offered
+		// here too; sshd taking it fails the check, which is the safe side.
+		if !sshx.IsPostQuantumKex(k) {
+			classical = append(classical, k)
+		}
+	}
+	if len(classical) == 0 {
+		return "", fmt.Errorf("the server's ssh client lists no classical key exchange to ask sshd with (%q)", out)
+	}
+	// No configuration and no authentication method: the answer is the key
+	// exchange, then a refused login. "; true" keeps that from failing.
+	out, err = c.Output(ctx, "ssh -v -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10 "+
+		"-o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o GSSAPIAuthentication=no -o HostbasedAuthentication=no "+
+		"-o KexAlgorithms="+strings.Join(classical, ",")+fmt.Sprintf(" -p %d ", port)+sshx.Quote(laddr)+" true 2>&1; true")
+	if err != nil {
+		return "", fmt.Errorf("ask sshd for a classical key exchange: %w", err)
+	}
+	return classicalKexAnswer(out)
+}
+
+// classicalKexAnswer reads the ssh -v output of SSHDClassicalKex.
+func classicalKexAnswer(out string) (string, error) {
+	const offer = "Their offer: "
+	for _, l := range strings.Split(out, "\n") {
+		if _, k, ok := strings.Cut(l, "kex: algorithm: "); ok && strings.TrimSpace(k) != "(no match)" {
+			return strings.TrimSpace(k), nil
+		}
+		if !strings.Contains(l, "no matching key exchange method found") {
+			continue
+		}
+		// sshd's own list: a key exchange the client could not speak.
+		_, list, _ := strings.Cut(l, offer)
+		for _, k := range strings.Split(strings.TrimSpace(list), ",") {
+			if k != "" && !sshx.IsPostQuantumKex(k) && !kexMarker(k) {
+				return k, nil
+			}
+		}
+		return "", nil
+	}
+	last := ""
+	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			last = l
+		}
+	}
+	return "", fmt.Errorf("no key exchange answer from sshd: %s", Printable(last))
+}
+
+// kexMarker reports whether name is one of the protocol extensions that
+// ride along in the key exchange list (RFC 8308, OpenSSH's strict KEX)
+// rather than a key exchange.
+func kexMarker(name string) bool {
+	return strings.HasPrefix(name, "ext-info-") || strings.HasPrefix(name, "kex-strict-")
 }
 
 // RestoreSSHD undoes one HardenSSHD call: it puts back the drop-in an

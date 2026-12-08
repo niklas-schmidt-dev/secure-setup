@@ -99,10 +99,12 @@ It needs `ssh.harden`, because the limit is part of the same sshd drop-in,
 and sshd must offer `mlkem768x25519-sha256`: with NTRU Prime alone,
 secure-setup itself and current OpenSSH clients could not log in any more,
 so the run refuses. After the reload, a run over SSH logs in again with a
-new connection. Every run then checks sshd's effective list and asks the
-running sshd for a handshake with classical key exchange only, which must be
-refused, and the key exchanges that sshd advertises must all be hybrids: a
-`KexAlgorithms` option on sshd's command line outranks the drop-in. If a
+new connection. Every run then checks sshd's effective list, and the
+server's own OpenSSH client asks the running sshd for a classical key
+exchange, which must be refused: a `KexAlgorithms` option on sshd's command
+line outranks the drop-in. That check stays on the server, so nobody on the
+network can answer in sshd's place; it needs the ssh client
+(`openssh-client`), which comes with sshd on Debian and Ubuntu. If a
 classical key exchange still works, the change is reverted.
 The Cloudflare Tunnel token is only sent over a post-quantum session.
 

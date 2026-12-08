@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,6 +58,72 @@ func TestHardenSSHDPostQuantumOnlyNeedsMLKEM(t *testing.T) {
 		}
 		if _, ok := h.files[dropInPath]; ok || len(h.scripts) > 0 {
 			t.Fatalf("%s: sshd was changed anyway", offered)
+		}
+		if !SSHDUnchanged(err) {
+			t.Fatalf("%s: the error does not say that nothing was written: %v", offered, err)
+		}
+	}
+}
+
+// failingHost fails every command.
+type failingHost struct{ recordHost }
+
+func (*failingHost) Output(context.Context, string) (string, error) {
+	return "", context.Canceled
+}
+
+// A HardenSSHD that could not even read the earlier drop-in changed
+// nothing, so its empty prev must not be restored: that would delete an
+// earlier run's drop-in. Once it has written, restoring is right again.
+func TestHardenSSHDUnchanged(t *testing.T) {
+	_, err := HardenSSHD(context.Background(), &failingHost{}, false, func(string) {})
+	if err == nil || !SSHDUnchanged(err) {
+		t.Fatalf("a failed read: %v", err)
+	}
+	if SSHDUnchanged(errors.New("apply sshd hardening: exit status 1")) || SSHDUnchanged(nil) {
+		t.Fatal("an ordinary error counts as unchanged")
+	}
+}
+
+// fakeSSHClient puts an ssh on PATH that lists OpenSSH 10.0's key exchanges
+// for -Q kex and otherwise prints answer and writes its arguments to args.
+func fakeSSHClient(t *testing.T, answer string) (args string) {
+	t.Helper()
+	dir := t.TempDir()
+	args = filepath.Join(dir, "args")
+	if err := os.WriteFile(filepath.Join(dir, "answer"), []byte(answer), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nif [ \"$1\" = -Q ]; then printf '%s\\n' diffie-hellman-group14-sha256 diffie-hellman-group18-sha512 curve25519-sha256 curve25519-sha256@libssh.org sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com mlkem768x25519-sha256; exit 0; fi\n" +
+		"echo \"$@\" > '" + args + "'\ncat '" + filepath.Join(dir, "answer") + "'\nexit 255\n"
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return args
+}
+
+// The running sshd is asked from the server itself with every classical
+// key exchange its OpenSSH client knows; what sshd takes, or advertises
+// beyond what the client speaks, is named, and a missing answer is an
+// error. The answers are OpenSSH 10.0's.
+func TestSSHDClassicalKex(t *testing.T) {
+	for name, c := range map[string]struct {
+		answer, want, wantErr string
+	}{
+		"post-quantum only": {answer: "debug1: kex: algorithm: (no match)\nUnable to negotiate with 100.64.0.1 port 2222: no matching key exchange method found. Their offer: mlkem768x25519-sha256,sntrup761x25519-sha512,ext-info-s,kex-strict-s-v00@openssh.com\n"},
+		"curve25519 taken":  {answer: "debug1: kex: algorithm: curve25519-sha256\nroot@100.64.0.1: Permission denied (publickey,password).\n", want: "curve25519-sha256"},
+		"advertised only":   {answer: "debug1: kex: algorithm: (no match)\nUnable to negotiate with 100.64.0.1 port 2222: no matching key exchange method found. Their offer: mlkem768x25519-sha256,diffie-hellman-group15-sha512,ext-info-s\n", want: "diffie-hellman-group15-sha512"},
+		"not listening":     {answer: "ssh: connect to host 100.64.0.1 port 2222: Connection refused\n", wantErr: "no key exchange answer from sshd: ssh: connect to host 100.64.0.1 port 2222: Connection refused"},
+	} {
+		args := fakeSSHClient(t, c.answer)
+		got, err := SSHDClassicalKex(context.Background(), &shHost{}, "100.64.0.1", 2222)
+		if got != c.want || (err == nil) != (c.wantErr == "") || (err != nil && !strings.Contains(err.Error(), c.wantErr)) {
+			t.Errorf("%s: %q, %v", name, got, err)
+		}
+		a, _ := os.ReadFile(args)
+		if !strings.Contains(string(a), "KexAlgorithms=diffie-hellman-group14-sha256,diffie-hellman-group18-sha512,curve25519-sha256,curve25519-sha256@libssh.org -p 2222 100.64.0.1 true") || !strings.Contains(string(a), "-F none") {
+			t.Errorf("%s: ssh %s", name, a)
 		}
 	}
 }

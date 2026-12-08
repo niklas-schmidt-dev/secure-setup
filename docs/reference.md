@@ -90,7 +90,7 @@ left alone, and the result says so.
 
 `"post_quantum_only": true` at the top level of a plan refuses key exchange
 without a post-quantum part: sshd keeps only the hybrid key exchanges it
-offers (checked with a classical-only handshake against the running sshd),
+offers (checked by asking the running sshd, from the server, for a classical one),
 cloudflared runs with `--post-quantum`, and a run stops before it changes
 anything when its own connection is not post-quantum. It needs
 `ssh.harden` and an OpenSSH with `mlkem768x25519-sha256` (9.9 or later).

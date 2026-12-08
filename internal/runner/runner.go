@@ -819,7 +819,9 @@ func (r *Runner) hardenSSH(ctx context.Context, log func(string)) error {
 	prev, err := remote.HardenSSHD(ctx, r.admin, r.o.Plan.PostQuantumOnly, log)
 	r.sshdPrev = prev
 	if err != nil {
-		_ = restoreSSHD(r.admin, prev, log)
+		if !remote.SSHDUnchanged(err) {
+			_ = restoreSSHD(r.admin, prev, log)
+		}
 		return err
 	}
 	auth := r.auth()
@@ -877,7 +879,7 @@ func verifyHardening(ctx context.Context, host remote.Host, p *plan.Plan, laddr 
 		}
 		if err = remote.VerifyPostQuantumSSHD(ctx, host); err == nil {
 			log("sshd's effective policy: post-quantum key exchange only")
-			if err = refusesClassicalKex(ctx, laddr, port); err == nil {
+			if err = refusesClassicalKex(ctx, host, laddr, port); err == nil {
 				log("the running sshd takes no classical key exchange (checked with a handshake)")
 				return nil
 			}
@@ -895,14 +897,14 @@ func verifyHardening(ctx context.Context, host remote.Host, p *plan.Plan, laddr 
 
 // classicalKexOf asks a running sshd for a key exchange without a
 // post-quantum part; tests replace it.
-var classicalKexOf = sshx.ClassicalKex
+var classicalKexOf = remote.SSHDClassicalKex
 
 // refusesClassicalKex checks the running sshd, not only its configuration:
 // a KexAlgorithms option on its command line, for example, outranks the
 // drop-in and survives a reload.
-func refusesClassicalKex(ctx context.Context, laddr string, port int) error {
+func refusesClassicalKex(ctx context.Context, host remote.Host, laddr string, port int) error {
 	addr := net.JoinHostPort(laddr, fmt.Sprint(port))
-	kex, err := classicalKexOf(ctx, addr)
+	kex, err := classicalKexOf(ctx, host, laddr, port)
 	switch {
 	case err != nil:
 		return fmt.Errorf("ask sshd on %s for a classical key exchange: %w", addr, err)

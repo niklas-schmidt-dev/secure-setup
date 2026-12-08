@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -700,7 +701,7 @@ func (h sshdHost) WriteFile(_ context.Context, path string, _ []byte, _ string) 
 // the hardening. So does an interruption before the check is done, with a
 // context of its own.
 func TestVerifyHardeningAsksRunningSSHD(t *testing.T) {
-	defer func(f func(context.Context, string) (string, error)) { classicalKexOf = f }(classicalKexOf)
+	defer func(f func(context.Context, remote.Host, string, int) (string, error)) { classicalKexOf = f }(classicalKexOf)
 	p := plan.Default()
 	p.PostQuantumOnly = true
 	for name, c := range map[string]struct {
@@ -715,8 +716,8 @@ func TestVerifyHardeningAsksRunningSSHD(t *testing.T) {
 		"interrupted":    {cancel: true, want: context.Canceled.Error()},
 	} {
 		var probed string
-		classicalKexOf = func(ctx context.Context, addr string) (string, error) {
-			probed = addr
+		classicalKexOf = func(ctx context.Context, _ remote.Host, laddr string, port int) (string, error) {
+			probed = net.JoinHostPort(laddr, strconv.Itoa(port))
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
