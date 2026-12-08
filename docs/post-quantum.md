@@ -106,9 +106,9 @@ so the run refuses. After the reload, a run over SSH logs in again with a
 new connection. Every run then checks sshd's effective list, and the
 server's own OpenSSH client asks the running sshd for a classical key
 exchange, which must be refused: a `KexAlgorithms` option on sshd's command
-line outranks the drop-in. That check stays on the server and only goes to
-one of its own addresses, so nobody on the network can answer in sshd's
-place; it needs the ssh client
+line outranks the drop-in. That check stays on the server: it only goes to
+an address the server routes to itself, so nobody on the network can
+answer in sshd's place; it needs the ssh client
 (`openssh-client`), which comes with sshd on Debian and Ubuntu. If a
 classical key exchange still works, the change is reverted.
 The Cloudflare Tunnel token is only sent over a post-quantum session.

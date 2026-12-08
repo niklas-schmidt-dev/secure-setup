@@ -88,7 +88,7 @@ func TestHardenSSHDUnchanged(t *testing.T) {
 
 // fakeSSHClient puts an ssh on PATH that lists OpenSSH 10.0's key exchanges
 // for -Q kex and otherwise prints answer and writes its arguments to args,
-// and an ip that knows 100.64.0.1 as this server's address.
+// and an ip that routes 100.64.0.1 to this server and the rest elsewhere.
 func fakeSSHClient(t *testing.T, answer string) (args string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -101,7 +101,8 @@ func fakeSSHClient(t *testing.T, answer string) (args string) {
 	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ip := "#!/bin/sh\ncase \"$*\" in *100.64.0.1*) echo '5: tailscale0    inet 100.64.0.1/32 scope global tailscale0';; esac\n"
+	ip := "#!/bin/sh\ncase \"$*\" in\n'route get 100.64.0.1') echo 'local 100.64.0.1 dev lo table local src 100.64.0.1 uid 0';;\n" +
+		"'route get '*) echo \"${3} via 10.0.0.1 dev eth0 src 10.0.0.2 uid 0\";;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte(ip), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +136,7 @@ func TestRunningSSHDKex(t *testing.T) {
 		"offered only": {answer: sshVV("mlkem768x25519-sha256,diffie-hellman-group15-sha512,ext-info-s", "(no match)") + refused,
 			offered: []string{"mlkem768x25519-sha256", "diffie-hellman-group15-sha512"}, classical: "diffie-hellman-group15-sha512"},
 		"not listening":   {answer: "ssh: connect to host 100.64.0.1 port 2222: Connection refused\n", wantErr: "no key exchange answer from sshd: ssh: connect to host 100.64.0.1 port 2222: Connection refused"},
-		"not this server": {laddr: "100.64.0.9", wantErr: "100.64.0.9 is not an address of this server"},
+		"not this server": {laddr: "100.64.0.9", wantErr: "100.64.0.9 is not routed to this server itself"},
 	} {
 		args := fakeSSHClient(t, c.answer)
 		laddr := c.laddr

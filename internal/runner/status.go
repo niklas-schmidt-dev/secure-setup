@@ -101,6 +101,14 @@ var askSSHD = func(ctx context.Context, host remote.Host, laddr string, port int
 	return runningSSHD{offered, took, err}
 }
 
+// sameSet reports whether a and b hold the same names, in any order.
+func sameSet(a, b []string) bool {
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(slices.Compact(x), slices.Compact(y))
+}
+
 // kexClass sorts a list of key exchanges into SSHD's words.
 func kexClass(kex []string) string {
 	hybrid := 0
@@ -145,18 +153,23 @@ func readPostQuantum(s *remote.State, run runningSSHD, ts *remote.TSStatus, conn
 			hybrid++
 		}
 	}
-	if conf := kexClass(s.SSHDKex); pq.SSHDSource == "running" && conf != "unknown" && conf != pq.SSHD {
+	if pq.SSHDSource == "running" && len(s.SSHDKex) > 0 && !sameSet(kex, s.SSHDKex) {
 		note("the running sshd offers " + strings.Join(kex, ", ") + ", not what its configuration says (" + strings.Join(s.SSHDKex, ", ") + "): an option on sshd's command line (-o KexAlgorithms) outranks the configuration; restart sshd without it")
+	}
+	// Advice from the configuration says so: the running sshd may differ.
+	sshdNote := note
+	if pq.SSHDSource == "configuration" {
+		sshdNote = func(n string) { note("according to sshd's configuration (the running sshd could not be asked), " + n) }
 	}
 	switch {
 	case len(kex) == 0 || slices.Contains(kex, ssh.KeyExchangeMLKEM768X25519):
 	case s.CryptoPolicy != "" && !strings.Contains(s.CryptoPolicy, ":PQ"):
 		// RHEL 9 has ML-KEM in its OpenSSH, but its policy leaves it out.
-		note("sshd's key exchange is not post-quantum because the system crypto policy " + s.CryptoPolicy + " leaves ML-KEM out: `update-crypto-policies --set " + s.CryptoPolicy + ":PQ` and a restart of sshd add it")
+		sshdNote("sshd's key exchange is not post-quantum because the system crypto policy " + s.CryptoPolicy + " leaves ML-KEM out: `update-crypto-policies --set " + s.CryptoPolicy + ":PQ` and a restart of sshd add it")
 	case hybrid == 0:
-		note("sshd offers no post-quantum key exchange, so a recording of an SSH session could be decrypted once quantum computers break today's key exchange; OpenSSH 9.9 and later offer ML-KEM (Debian 13, Ubuntu 26.04, RHEL 10)")
+		sshdNote("sshd offers no post-quantum key exchange, so a recording of an SSH session could be decrypted once quantum computers break today's key exchange; OpenSSH 9.9 and later offer ML-KEM (Debian 13, Ubuntu 26.04, RHEL 10)")
 	default:
-		note("sshd offers NTRU Prime but no ML-KEM key exchange: plain ssh from OpenSSH 9.0 or later is post-quantum here, secure-setup's own connections are not. OpenSSH 9.9 or later adds ML-KEM (Debian 13, Ubuntu 26.04, RHEL 10)")
+		sshdNote("sshd offers NTRU Prime but no ML-KEM key exchange: plain ssh from OpenSSH 9.0 or later is post-quantum here, secure-setup's own connections are not. OpenSSH 9.9 or later adds ML-KEM (Debian 13, Ubuntu 26.04, RHEL 10)")
 	}
 	if ts == nil {
 		pq.TailscalePeersUnknown = s.TailscaleVersion != ""

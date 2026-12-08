@@ -182,6 +182,18 @@ func TestStatusPostQuantum(t *testing.T) {
 			want:      []string{"SSH: classical key exchange only\n"},
 			wantNotes: []string{"the running sshd offers curve25519-sha256, not what its configuration says", "sshd offers no post-quantum key exchange"},
 		},
+		"same kind, different list": {
+			lines:   append(lockedDown(), "SSHD_KEX="+openSSH10Kex),
+			running: []string{"sntrup761x25519-sha512", "curve25519-sha256"}, took: "curve25519-sha256",
+			want:      []string{"SSH: post-quantum key exchange offered, classical still accepted\n"},
+			wantNotes: []string{"the running sshd offers sntrup761x25519-sha512, curve25519-sha256, not what its configuration says", "sshd offers NTRU Prime but no ML-KEM key exchange"},
+		},
+		"sshd not asked, classical configuration": {
+			lines:     append(lockedDown(), "SSHD_KEX=curve25519-sha256,ecdh-sha2-nistp256"),
+			askErr:    errors.New("no ssh client"),
+			want:      []string{"SSH: classical key exchange only (sshd's configuration; the running sshd could not be asked: no ssh client)"},
+			wantNotes: []string{"according to sshd's configuration (the running sshd could not be asked), sshd offers no post-quantum key exchange"},
+		},
 		"sshd not asked": {
 			lines:  append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256"),
 			askErr: errors.New("no ssh client"),

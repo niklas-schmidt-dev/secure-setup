@@ -214,13 +214,14 @@ func VerifyPostQuantumSSHD(ctx context.Context, c Host) error {
 // sshd -T, this sees options given on sshd's command line.
 //
 // The question comes from the server itself, with its own OpenSSH client,
-// which speaks every key exchange OpenSSH has. laddr must be one of the
-// server's own addresses, so the connection never leaves it and nobody on
-// the network can answer in sshd's place; over SSH, c is the run's
-// authenticated session.
+// which speaks every key exchange OpenSSH has. The server must route laddr
+// to itself (ip route get, policy routing included), so the connection
+// never leaves it and nobody on the network can answer in sshd's place;
+// over SSH, c is the run's authenticated session. NAT rules on the server
+// are trusted like its sshd: whoever can change them can replace sshd.
 func RunningSSHDKex(ctx context.Context, c Host, laddr string, port int) (offered []string, took string, err error) {
-	if out, err := c.Output(ctx, "ip -o addr show to "+sshx.Quote(laddr)+" 2>/dev/null"); err != nil || strings.TrimSpace(out) == "" {
-		return nil, "", fmt.Errorf("%s is not an address of this server, so asking sshd there could reach another machine", laddr)
+	if out, err := c.Output(ctx, "ip route get "+sshx.Quote(laddr)+" 2>/dev/null"); err != nil || !strings.HasPrefix(strings.TrimSpace(out), "local ") {
+		return nil, "", fmt.Errorf("%s is not routed to this server itself, so asking sshd there could reach another machine", laddr)
 	}
 	out, err := c.Output(ctx, "ssh -Q kex")
 	if err != nil {
