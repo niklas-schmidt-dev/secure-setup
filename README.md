@@ -28,6 +28,10 @@ computer or directly on the server.
   previous firewall if the new rules are not confirmed in time.
 - **Repeatable setup.** Save the wizard's answers as a JSON plan. Passwords,
   auth keys and tunnel tokens are excluded from the saved plan.
+- **Ready for post-quantum.** Each run and `status` show which connections
+  use a post-quantum key exchange, Tailscale and cloudflared keep updating,
+  and `post_quantum_only` refuses the rest. See
+  [post-quantum security](docs/post-quantum.md).
 
 ## Access at a glance
 
@@ -329,6 +333,7 @@ For confirmation modes, boot-check logs and recovery commands, see the
 | [Networking](docs/networking.md) | Cloudflare IP ranges and tunnels, Docker, Tailscale SSH, existing private networks and servers without IPv4. |
 | [Reference](docs/reference.md) | Saved plans, environment variables, supported platforms and server changes. |
 | [Recovery](docs/recovery.md) | Confirmation modes, rollback, reboot checks and undo. |
+| [Post-quantum security](docs/post-quantum.md) | Which connections resist a future quantum computer, per distribution, and `post_quantum_only`. |
 | [Security](SECURITY.md) | Threat model, release provenance and private vulnerability reporting. |
 | [Cloud-init example](examples/cloud-init.yaml) | Unattended first-boot setup. |
 

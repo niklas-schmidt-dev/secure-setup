@@ -31,8 +31,12 @@ import (
 const dialTimeout = 20 * time.Second
 
 // plainHostKeyAlgos is x/crypto's default host key preference without
-// certificate, DSA and SHA-1 RSA algorithms.
+// certificate, DSA and SHA-1 RSA algorithms. The post-quantum hybrid of
+// ML-DSA-44 and Ed25519 comes first, as in OpenSSH 10.6, whose ssh-keygen -A
+// creates such a host key: a server that has one is asked for it. A server
+// without one presents the kind it would have presented before.
 var plainHostKeyAlgos = []string{
+	ssh.KeyAlgoMLDSA44Ed25519,
 	ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521,
 	ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoED25519,
 }
@@ -82,6 +86,7 @@ type Client struct {
 // per connection: the first kind in the client's list that it has. The two
 // RSA entries are signature algorithms of the same key.
 var hostKeyTypes = [][]string{
+	{ssh.KeyAlgoMLDSA44Ed25519},
 	{ssh.KeyAlgoED25519},
 	{ssh.KeyAlgoECDSA256},
 	{ssh.KeyAlgoECDSA384},
@@ -94,7 +99,7 @@ func algosFor(key ssh.PublicKey) []string {
 	switch t := key.Type(); t {
 	case ssh.KeyAlgoRSA:
 		return []string{ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512}
-	case ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521:
+	case ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521:
 		return []string{t}
 	}
 	return plainHostKeyAlgos
@@ -607,7 +612,10 @@ func (p HostKeyPolicy) remember(hostname string, key ssh.PublicKey) error {
 
 // ---- authentication ----
 
-var defaultKeyNames = []string{"id_ed25519", "id_ecdsa", "id_rsa"}
+// defaultKeyNames are the key files in ~/.ssh that are used when no key is
+// named. id_mldsa44_ed25519 is OpenSSH 10.6's post-quantum hybrid; servers
+// before 10.6 do not accept it, so it comes last.
+var defaultKeyNames = []string{"id_ed25519", "id_ecdsa", "id_rsa", "id_mldsa44_ed25519"}
 
 func authMethods(a Auth) ([]ssh.AuthMethod, error) {
 	var signers []ssh.Signer
@@ -709,7 +717,9 @@ func KeyNeedsPassphrase(path string) bool {
 
 // LocalPublicKeys returns candidate authorized_keys lines in order of
 // preference: an explicit public key, the explicit key's .pub, ssh-agent keys,
-// then the default ~/.ssh/*.pub files.
+// then the default ~/.ssh/*.pub files. Of the keys nobody named, post-quantum
+// ML-DSA keys come after the others: the first line is the one installed on
+// a server, and OpenSSH before 10.6 ignores them.
 func LocalPublicKeys(a Auth, pubKeyPath string) []string {
 	var out []string
 	add := func(line string) {
@@ -740,13 +750,31 @@ func LocalPublicKeys(a Auth, pubKeyPath string) []string {
 	if a.KeyPath != "" {
 		readPub(a.KeyPath + ".pub")
 	}
+	named := len(out)
 	for _, s := range agentSigners() {
 		add(string(ssh.MarshalAuthorizedKey(s.PublicKey())))
 	}
 	for _, name := range defaultKeyNames {
 		readPub(filepath.Join(homeDir(), ".ssh", name+".pub"))
 	}
+	rest := out[named:]
+	slices.SortStableFunc(rest, func(x, y string) int {
+		return boolCmp(isMLDSAKey(x), isMLDSAKey(y))
+	})
 	return out
+}
+
+// isMLDSAKey reports whether an authorized_keys line holds an ML-DSA key.
+func isMLDSAKey(line string) bool { return strings.HasPrefix(line, "ssh-mldsa") }
+
+func boolCmp(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
 }
 
 // PublicKeyBlob returns the base64 part of an authorized_keys line.

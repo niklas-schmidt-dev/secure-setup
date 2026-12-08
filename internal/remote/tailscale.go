@@ -29,6 +29,25 @@ type TSNode struct {
 	DNSName      string   `json:"DNSName"`
 	TailscaleIPs []string `json:"TailscaleIPs"`
 	Online       bool     `json:"Online"`
+	// Protocol and LastProtocol name the WireGuard handshake of the current
+	// and the last session with this peer (Tailscale 1.106 and later):
+	// TSProtocolPQ for the hybrid post-quantum one.
+	Protocol     string `json:"Protocol"`
+	LastProtocol string `json:"LastProtocol"`
+}
+
+// TSProtocolPQ is the WireGuard handshake that adds ML-KEM-768 to Curve25519
+// (Noise IKhfs+psk2), which Tailscale uses between two nodes on 1.106 or
+// later.
+const TSProtocolPQ = "wg-v1-ts-pqh-v1"
+
+// SessionProtocol is the handshake of the peer's latest WireGuard session,
+// "" when it had none; Tailscale's own status reads it the same way.
+func (n TSNode) SessionProtocol() string {
+	if n.LastProtocol != "" {
+		return n.LastProtocol
+	}
+	return n.Protocol
 }
 
 // TailscaleStatus reads the node state. It fails when tailscaled is not running.

@@ -23,6 +23,9 @@ test/e2e/run.sh
 # The same over the server's IPv6 addresses
 E2E_IPV6=1 test/e2e/run.sh
 
+# With post_quantum_only, against a Debian 13 server (OpenSSH 10 has ML-KEM)
+E2E_POST_QUANTUM=1 E2E_SERVER_IMAGE=secure-setup-e2e-server:trixie test/e2e/run.sh
+
 # Local setup: login, confirmation, self-checks, rollback, TUI and undo
 test/e2e/run-here.sh
 ```
@@ -45,8 +48,14 @@ Build the images first:
 
 ```sh
 docker --context nas-docker build -t secure-setup-e2e-server -f test/e2e/Dockerfile.server test/e2e
+docker --context nas-docker build -t secure-setup-e2e-server:trixie --build-arg DEBIAN=trixie -f test/e2e/Dockerfile.server test/e2e
 docker --context nas-docker build -t secure-setup-e2e-client -f test/e2e/Dockerfile.client test/e2e
 ```
+
+The default server image is Debian 12, whose OpenSSH has no ML-KEM, so
+`run.sh` there checks that the run names its classical key exchange. A
+systemd container fails to start with "Too many open files" when the Docker
+host has used up `fs.inotify.max_user_instances` (128 by default).
 
 Layout:
 

@@ -78,10 +78,25 @@ from the environment or the wizard, not from the JSON file.
 
 `auto_updates` turns on the system's own unattended updates, so fixes keep
 arriving after the one update of the run. On Debian and Ubuntu that is
-unattended-upgrades, which installs security updates every day. On Fedora
-and the RHEL family it is dnf-automatic, which installs all updates. The
-server is not rebooted by them. Other package managers are left alone, and
-the result says so.
+unattended-upgrades, which installs security updates every day, and also
+updates Tailscale and cloudflared from their makers' repositories, which it
+would otherwise leave alone (Tailscale's post-quantum handshake arrived that
+way, in 1.106). On Fedora and the RHEL family it is dnf-automatic, which
+installs all updates. The server is not rebooted by them, and a new
+cloudflared takes over when its service restarts. Other package managers are
+left alone, and the result says so.
+
+### Post-quantum only
+
+`"post_quantum_only": true` at the top level of a plan refuses key exchange
+without a post-quantum part: sshd keeps only the hybrid key exchanges it
+offers (checked by asking the running sshd, from the server, for a classical one),
+cloudflared runs with `--post-quantum`, and a run stops before it changes
+anything when its own connection is not post-quantum. It needs
+`ssh.harden` and an OpenSSH with `mlkem768x25519-sha256` (9.9 or later).
+Clients without a hybrid key exchange cannot log in any more. The wizard does
+not ask for it but shows it on the review. See
+[post-quantum security](post-quantum.md).
 
 ### Tags and a control server of your own
 
@@ -120,8 +135,10 @@ secure-setup status --here
 `status` reads everything from the server: whether the rules are loaded and
 come back at boot, the admin rule, the web ports and the Cloudflare ranges,
 public ports, the tunnel, Tailscale, sshd's effective policy, automatic
-updates and a pending reboot. It needs no plan, changes nothing, lists what
-is wrong and exits with 1 when it found a problem. With `-f`, the port, user
+updates, a pending reboot, and which connections use a post-quantum key
+exchange. It needs no plan, changes nothing, lists what is wrong and exits
+with 1 when it found a problem; post-quantum advice is listed apart and does
+not count as a problem. With `-f`, the port, user
 and key come from the plan and the address is the private one: the existing
 network's address, or the server's name in the tailnet.
 
@@ -136,12 +153,12 @@ when it ends.
 | `/etc/nftables.conf` | the ruleset, loaded by `nftables.service` at boot (a previous file is kept as `.secure-setup.bak`); where the unit loads another file, such as `/etc/sysconfig/nftables.conf` on Fedora and RHEL, that file gets an `include` of it. A system whose `nftables.service` loads no file is refused before any rule goes live |
 | `/etc/secure-setup/cloudflare.nft` | Cloudflare IPv4 and IPv6 ranges, included by the ruleset |
 | `/usr/local/sbin/secure-setup-cloudflare-sync` | refreshes the ranges; run daily by `secure-setup-cloudflare-sync.timer` |
-| `/etc/ssh/sshd_config.d/00-secure-setup.conf` | password login off, root login with keys only |
+| `/etc/ssh/sshd_config.d/00-secure-setup.conf` | password login off, root login with keys only; with `post_quantum_only` also `KexAlgorithms` with the post-quantum key exchanges only |
 | `/var/lib/secure-setup/` | rollback script and the previous ruleset; `decided` once the confirmation or the rollback timer claimed an apply's outcome; `rolled-back` appears if a rollback ever fired |
-| `/etc/apt/apt.conf.d/52secure-setup-auto-upgrades` | with `auto_updates` on Debian and Ubuntu: turns unattended-upgrades on. On Fedora and the RHEL family the dnf-automatic timer is enabled instead (with dnf 5, `/etc/systemd/system/dnf5-automatic.service.d/secure-setup.conf` makes its service install what it downloads) |
+| `/etc/apt/apt.conf.d/52secure-setup-auto-upgrades` | with `auto_updates` on Debian and Ubuntu: turns unattended-upgrades on and adds the Tailscale and cloudflared repositories to it. On Fedora and the RHEL family the dnf-automatic timer is enabled instead (with dnf 5, `/etc/systemd/system/dnf5-automatic.service.d/secure-setup.conf` makes its service install what it downloads) |
 | `/etc/secure-setup/plan.json` | the answers of a `here` run, for `secure-setup here -f` next time |
 | `/etc/secure-setup/cloudflared.token` | optional Cloudflare Tunnel token, mode 0600, read by cloudflared through `--token-file` |
-| `secure-setup-cloudflared.service` | optional outbound tunnel; connects before the firewall is applied and is checked again after reboot |
+| `secure-setup-cloudflared.service` | optional outbound tunnel; connects before the firewall is applied and is checked again after reboot; runs with `--post-quantum` under `post_quantum_only` |
 | `secure-setup-bootcheck.service` | after a `here` run's reboot: checks the lockdown once, writes `/var/log/secure-setup-bootcheck.log` and `/etc/motd.d/secure-setup` (shown at login), then disables itself |
 
 ufw or firewalld, when active, keep running until the new rules go live under

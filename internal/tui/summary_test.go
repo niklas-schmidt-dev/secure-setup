@@ -38,3 +38,24 @@ func TestSummaryPublicSSH(t *testing.T) {
 		t.Fatalf("untested public SSH: %q", out)
 	}
 }
+
+// The summary names the run's key exchange, and highlights a classical one.
+func TestSummaryKeyExchange(t *testing.T) {
+	p := plan.Default()
+	for _, c := range []struct {
+		r    runner.Result
+		want string
+	}{
+		{runner.Result{KeyExchange: "mlkem768x25519-sha256"}, "Key exchange             post-quantum (mlkem768x25519-sha256)"},
+		{runner.Result{KeyExchange: "curve25519-sha256"}, "this run's connection used curve25519-sha256, which is not post-quantum"},
+		{runner.Result{KeyExchange: "mlkem768x25519-sha256", PostQuantumOnly: true}, "post-quantum only; sshd refuses classical key exchange"},
+		{runner.Result{Local: true, PostQuantumOnly: true}, "post-quantum only; sshd refuses classical key exchange"},
+	} {
+		if out := Summary(&p, &c.r); !strings.Contains(out, c.want) {
+			t.Errorf("%+v: summary lacks %q:\n%s", c.r, c.want, out)
+		}
+	}
+	if out := Summary(&p, &runner.Result{Local: true}); strings.Contains(out, "Key exchange") {
+		t.Fatalf("a local run without the setting names a key exchange:\n%s", out)
+	}
+}

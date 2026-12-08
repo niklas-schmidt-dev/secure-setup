@@ -95,7 +95,7 @@ func TestSessionsCoverEverySSHPort(t *testing.T) {
 	if _, err := Sessions(context.Background(), &bareHost{}, 22); err == nil {
 		t.Fatal("a failing ss gave an empty list")
 	}
-	if !strings.Contains(detectScript, `$1=="listenaddress"{n=split($2,a,":"); printf "%s ", a[n]}`) {
+	if !strings.Contains(detectScript, `tolower($1)=="listenaddress"{n=split($2,a,":"); printf "%s ", a[n]}`) {
 		t.Fatal("detect does not read the ports of ListenAddress")
 	}
 	f := &Facts{SSHPort: 22}
@@ -404,7 +404,7 @@ func TestOnCardScript(t *testing.T) {
 func TestHardenKeepsStricterPermitRootLogin(t *testing.T) {
 	for cur, want := range map[string]string{"no": "PermitRootLogin no", "forced-commands-only": "PermitRootLogin forced-commands-only", "yes": "PermitRootLogin prohibit-password", "without-password": "PermitRootLogin prohibit-password"} {
 		h := &recordHost{output: func(string) string { return cur }}
-		if _, err := HardenSSHD(context.Background(), h, func(string) {}); err != nil {
+		if _, err := HardenSSHD(context.Background(), h, false, func(string) {}); err != nil {
 			t.Fatal(err)
 		}
 		if got := h.files[dropInPath]; !strings.Contains(got, want) {
@@ -500,7 +500,7 @@ func TestRestoreSSHDKeepsEarlierRun(t *testing.T) {
 		}
 		return "no"
 	}}
-	prev, err := HardenSSHD(context.Background(), h, func(string) {})
+	prev, err := HardenSSHD(context.Background(), h, false, func(string) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -707,7 +707,7 @@ func TestSetupTunnelKeepsTokenOffCommandLines(t *testing.T) {
 		}
 		return ""
 	}}
-	if err := SetupTunnel(context.Background(), h, token, func(string) {}); err != nil {
+	if err := SetupTunnel(context.Background(), h, token, false, func(string) {}); err != nil {
 		t.Fatal(err)
 	}
 	unit := h.files[unitDir+TunnelUnit+".service"]
@@ -719,6 +719,20 @@ func TestSetupTunnelKeepsTokenOffCommandLines(t *testing.T) {
 	}
 	if !strings.Contains(h.all(), "/ready") || !strings.Contains(h.all(), `grep -q "pid=$pid,"`) || !strings.Contains(h.all(), "systemctl disable --now "+TunnelUnit) {
 		t.Fatal("setup does not wait for the tunnel connection, or leaves a failed tunnel running")
+	}
+	// post_quantum_only: cloudflared refuses a classical key exchange, and
+	// a plan without it takes that back on the next run.
+	if err := SetupTunnel(context.Background(), h, token, true, func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	if unit := h.files[unitDir+TunnelUnit+".service"]; !strings.Contains(unit, " run --post-quantum --token-file "+TunnelTokenPath) {
+		t.Fatalf("post-quantum unit %q", unit)
+	}
+	if err := SetupTunnel(context.Background(), h, "", false, func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	if unit := h.files[unitDir+TunnelUnit+".service"]; strings.Contains(unit, "--post-quantum") {
+		t.Fatalf("unit kept --post-quantum: %q", unit)
 	}
 }
 

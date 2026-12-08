@@ -130,7 +130,7 @@ d exec "$srv" nft list set inet secure_setup cloudflare_v4 | grep -q '173.245.48
 d exec "$srv" sh -c 'systemctl is-enabled nftables' | grep -q enabled && echo "   nftables.service enabled"
 d exec "$srv" systemctl is-active --quiet secure-setup-cloudflare-sync.timer && echo "   cloudflare sync timer active"
 d exec "$srv" systemctl is-active --quiet secure-setup-rollback.timer && fail "rollback timer still armed" || echo "   rollback timer cancelled"
-d exec "$srv" sh -c 'sshd -T | grep -q "^passwordauthentication no"' && echo "   sshd password auth off"
+d exec "$srv" sh -c 'sshd -T | grep -qi "^passwordauthentication no"' && echo "   sshd password auth off"
 d exec "$srv" grep -q 'Managed by secure-setup' /etc/nftables.conf && echo "   /etc/nftables.conf persisted"
 d exec "$srv" test -f /var/lib/secure-setup/confirm-expect && fail "confirm-expect left behind" || echo "   confirm markers cleaned"
 d exec "$srv" grep -q "Confirmed by.*login by root from $cliprv" /root/run1.log || fail "summary does not name the confirming login"
@@ -240,7 +240,7 @@ wait_log /root/run7.log "EXIT=" 180
 d exec "$srv" grep -q "WALK: cleanup ran" /root/run7.log || { d exec "$srv" tail -40 /root/run7.log; fail "the wizard did not wait for the cleanup"; }
 d exec "$srv" grep -q "WALK: exit 130" /root/run7.log || { d exec "$srv" grep -a WALK /root/run7.log; fail "an aborted wizard should exit 130"; }
 d exec "$srv" test -f /etc/ssh/sshd_config.d/00-secure-setup.conf && fail "sshd drop-in left behind after ctrl+c" || true
-d exec "$srv" sh -c 'sshd -T | grep -q "^passwordauthentication yes"' || fail "password login not restored after ctrl+c"
+d exec "$srv" sh -c 'sshd -T | grep -qi "^passwordauthentication yes"' || fail "password login not restored after ctrl+c"
 echo "   the wizard waited: password login restored, exit 130"
 for i in $(seq 1 90); do
 	d exec "$srv" nft list table inet secure_setup >/dev/null 2>&1 || break

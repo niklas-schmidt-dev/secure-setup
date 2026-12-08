@@ -89,6 +89,11 @@ type Result struct {
 	Tunnel          bool   // web traffic arrives through a Cloudflare Tunnel
 	RebootScheduled bool   // local run: reboots shortly; the boot check reports
 	TailscaleSSH    string // "on", or why it stayed off; "" when not requested
+	// KeyExchange is the key exchange of the run's SSH connection, such as
+	// "mlkem768x25519-sha256"; "" for a local run.
+	KeyExchange string
+	// PostQuantumOnly: sshd accepts post-quantum key exchange only.
+	PostQuantumOnly bool
 }
 
 // Runner executes one plan.
@@ -302,6 +307,9 @@ func (r *Runner) connect(ctx context.Context, log func(string)) error {
 	}
 	r.pub = c
 	r.hostKey = c.HostKey
+	if err := r.checkKeyExchange(c.KeyExchange(), log); err != nil {
+		return err
+	}
 	if c.Sudo {
 		log("not root; using passwordless sudo")
 	}
@@ -370,6 +378,47 @@ func (r *Runner) connect(ctx context.Context, log func(string)) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// checkKeyExchange reports whether the run's connection has a post-quantum
+// key exchange, so that what crosses it stays confidential even against a
+// recording decrypted by a future quantum computer. Without one, a
+// post_quantum_only plan stops before the server is changed. The session
+// that carries the Cloudflare Tunnel token is checked in setupTunnel.
+func (r *Runner) checkKeyExchange(kex string, log func(string)) error {
+	r.result.KeyExchange = kex
+	if sshx.IsPostQuantumKex(kex) {
+		log("key exchange " + kex + ": post-quantum")
+		return nil
+	}
+	why := fmt.Sprintf("this connection's key exchange %s is not post-quantum: the server's sshd does not offer %s", orUnknown(kex), ssh.KeyExchangeMLKEM768X25519)
+	if r.o.Plan.PostQuantumOnly {
+		return errors.New(why + ", which post_quantum_only needs. Nothing has changed yet. " + remote.MLKEMHint + "; or leave post_quantum_only off")
+	}
+	log(why)
+	return nil
+}
+
+// checkTokenTransport looks at the key exchange of the session that is about
+// to carry the Cloudflare Tunnel token, which does not expire: a recording
+// of a classical one could reveal it once quantum computers break today's
+// key exchange. post_quantum_only refuses to send it; otherwise the
+// operator hears about it. A run on the server itself sends nothing.
+func (r *Runner) checkTokenTransport(host remote.Host) error {
+	c, ok := host.(interface{ KeyExchange() string })
+	if !ok || r.o.Plan.Firewall.TunnelToken == "" {
+		return nil
+	}
+	kex := c.KeyExchange()
+	if sshx.IsPostQuantumKex(kex) {
+		return nil
+	}
+	why := "the connection that carries the Cloudflare Tunnel token uses the key exchange " + orUnknown(kex) + ", which is not post-quantum"
+	if r.o.Plan.PostQuantumOnly {
+		return errors.New(why + ", and post_quantum_only does not send the token over it; the tunnel was not changed")
+	}
+	r.attention(why + ", so a recording of it could reveal the token once quantum computers break today's key exchange. To keep it off, run `secure-setup here` on the server instead, from a plain ssh login; or replace the token later")
 	return nil
 }
 
@@ -672,10 +721,13 @@ func (r *Runner) setupTunnel(ctx context.Context, host remote.Host, log func(str
 	if !r.o.Plan.Firewall.CloudflareTunnel {
 		return remote.RemoveTunnel(ctx, host, log)
 	}
+	if err := r.checkTokenTransport(host); err != nil {
+		return err
+	}
 	if err := remote.InstallCloudflared(ctx, host, r.facts, log); err != nil {
 		return err
 	}
-	if err := remote.SetupTunnel(ctx, host, r.o.Plan.Firewall.TunnelToken, log); err != nil {
+	if err := remote.SetupTunnel(ctx, host, r.o.Plan.Firewall.TunnelToken, r.o.Plan.PostQuantumOnly, log); err != nil {
 		return err
 	}
 	r.result.Tunnel = true
@@ -764,10 +816,12 @@ func (r *Runner) dialAdminRetry(ctx context.Context, target string, wait time.Du
 }
 
 func (r *Runner) hardenSSH(ctx context.Context, log func(string)) error {
-	prev, err := remote.HardenSSHD(ctx, r.admin, log)
+	prev, err := remote.HardenSSHD(ctx, r.admin, r.o.Plan.PostQuantumOnly, log)
 	r.sshdPrev = prev
 	if err != nil {
-		_ = remote.RestoreSSHD(ctx, r.admin, prev, log)
+		if !remote.SSHDUnchanged(err) {
+			_ = restoreSSHD(r.admin, prev, log)
+		}
 		return err
 	}
 	auth := r.auth()
@@ -784,45 +838,107 @@ func (r *Runner) hardenSSH(ctx context.Context, log func(string)) error {
 			break
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return revertInterrupted(r.admin, r.sshdPrev, ctx.Err(), log)
 		}
 		if time.Now().After(deadline) {
 			log("key login no longer works, reverting the sshd change: " + shortErr(err))
-			if rerr := remote.RestoreSSHD(ctx, r.admin, r.sshdPrev, log); rerr != nil {
+			if rerr := restoreSSHD(r.admin, r.sshdPrev, log); rerr != nil {
 				return fmt.Errorf("key login failed (%v) and the revert failed too: %w", err, rerr)
 			}
 			return fmt.Errorf("key-only login did not work, sshd hardening was reverted: %w", err)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return revertInterrupted(r.admin, r.sshdPrev, ctx.Err(), log)
 		case <-time.After(2 * time.Second):
 		}
 	}
 	log("key-only login verified over the private network")
-	if err := verifyKeysOnly(ctx, r.admin, r.o.Plan.Server.User, r.result.AdminAddress, r.facts.SSHPort, r.sshdPrev, log); err != nil {
+	if err := verifyHardening(ctx, r.admin, r.o.Plan, r.result.AdminAddress, r.facts.SSHPort, r.sshdPrev, log); err != nil {
 		return err
 	}
 	r.result.Hardened = true
+	r.result.PostQuantumOnly = r.o.Plan.PostQuantumOnly
 	return nil
 }
 
-// verifyKeysOnly checks sshd's effective per-connection policy after the
-// hardening and reverts it when passwords are still accepted anywhere.
-func verifyKeysOnly(ctx context.Context, host remote.Host, user, laddr string, port int, prev string, log func(string)) error {
+// verifyHardening checks sshd's effective per-connection policy after the
+// hardening and reverts it when passwords are still accepted anywhere, or,
+// for post_quantum_only, when a classical key exchange is still offered or
+// the running sshd still completes one.
+func verifyHardening(ctx context.Context, host remote.Host, p *plan.Plan, laddr string, port int, prev string, log func(string)) error {
+	user := p.Server.User
 	if user == "" {
 		user = "root"
 	}
 	err := remote.VerifySSHD(ctx, host, user, laddr, port, keysOnlyPeers...)
 	if err == nil {
 		log("sshd's effective policy: password and keyboard-interactive login off")
-		return nil
+		if !p.PostQuantumOnly {
+			return nil
+		}
+		if err = remote.VerifyPostQuantumSSHD(ctx, host); err == nil {
+			log("sshd's effective policy: post-quantum key exchange only")
+			if err = checkRunningSSHD(ctx, host, laddr, port); err == nil {
+				log("the running sshd takes no classical key exchange and offers ML-KEM (checked with a handshake)")
+				return nil
+			}
+		}
 	}
-	log("password login is still possible, reverting the sshd change: " + shortErr(err))
-	if rerr := remote.RestoreSSHD(ctx, host, prev, log); rerr != nil {
+	if ctx.Err() != nil {
+		return revertInterrupted(host, prev, ctx.Err(), log)
+	}
+	log("the hardening did not take full effect, reverting the sshd change: " + shortErr(err))
+	if rerr := restoreSSHD(host, prev, log); rerr != nil {
 		return fmt.Errorf("%v, and the revert failed too: %w", err, rerr)
 	}
 	return fmt.Errorf("sshd hardening did not take effect and was reverted: %w", err)
+}
+
+// runningSSHDKex asks the running sshd, from the server, which key
+// exchanges it offers and takes; tests replace it.
+var runningSSHDKex = remote.RunningSSHDKex
+
+// checkRunningSSHD checks the running sshd, not only its configuration: a
+// KexAlgorithms option on its command line, for example, outranks the
+// drop-in and survives a reload. It must accept no classical key exchange
+// and still offer ML-KEM, which secure-setup's own client needs.
+func checkRunningSSHD(ctx context.Context, host remote.Host, laddr string, port int) error {
+	addr := net.JoinHostPort(laddr, fmt.Sprint(port))
+	offered, took, err := runningSSHDKex(ctx, host, laddr, port)
+	if err != nil {
+		return fmt.Errorf("ask sshd on %s for its key exchanges: %w", addr, err)
+	}
+	for _, k := range offered {
+		if took == "" && !sshx.IsPostQuantumKex(k) {
+			took = k
+		}
+	}
+	if took != "" {
+		return fmt.Errorf("sshd on %s still accepts %s, which has no post-quantum part, although its configuration offers none; a KexAlgorithms option on its command line would do that", addr, took)
+	}
+	if !slices.Contains(offered, ssh.KeyExchangeMLKEM768X25519) {
+		return fmt.Errorf("the running sshd on %s offers %s but not %s, which secure-setup's own client needs, although its configuration offers it; a KexAlgorithms option on its command line would do that", addr, strings.Join(offered, ", "), ssh.KeyExchangeMLKEM768X25519)
+	}
+	return nil
+}
+
+// restoreSSHD puts the earlier sshd drop-in back with a context of its own,
+// so that an interrupted run can still revert.
+func restoreSSHD(host remote.Host, prev string, log func(string)) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return remote.RestoreSSHD(ctx, host, prev, log)
+}
+
+// revertInterrupted reverts an sshd change that the run could not verify
+// before it was interrupted.
+func revertInterrupted(host remote.Host, prev string, cause error, log func(string)) error {
+	if err := restoreSSHD(host, prev, log); err != nil {
+		return fmt.Errorf("%w; reverting the unverified sshd change failed too: %v", cause, err)
+	}
+	log("the sshd change was reverted: the run stopped before it was verified")
+	return cause
 }
 
 // resolveWAN picks the internet interface for the forward chain. A value in

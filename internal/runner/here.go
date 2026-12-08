@@ -146,6 +146,15 @@ func (r *Runner) hereDetect(ctx context.Context, log func(string)) error {
 	if f.PkgMgr == "" {
 		return errors.New("no supported package manager found (apt-get, dnf, yum, pacman, zypper)")
 	}
+	// Checked before anything changes, as a run over SSH does with its
+	// own connection.
+	if p.PostQuantumOnly {
+		kex, err := remote.PostQuantumSSHD(ctx, r.local)
+		if err != nil {
+			return err
+		}
+		log("sshd offers post-quantum key exchange: " + strings.Join(kex, ", "))
+	}
 	if r.o.Unattended && !p.Tailscale.UseExisting && p.Tailscale.AuthKey == "" && f.TailscaleState != "Running" {
 		return errors.New("an unattended run cannot join the tailnet with a login link: nobody is there to open it, and anyone who reads the pending link could add this machine to their own tailnet. Set TS_AUTHKEY, or run `secure-setup here` in a terminal")
 	}
@@ -212,6 +221,10 @@ func (r *Runner) hereDetect(ctx context.Context, log func(string)) error {
 				log("no usable public key in authorized_keys for " + user + "; Tailscale SSH (enabled in the next steps) keeps you in after password login is disabled")
 			} else {
 				r.result.HardenNote = "no usable public key in ~" + user + "/.ssh/authorized_keys; add one first, or enable Tailscale SSH"
+				if p.PostQuantumOnly {
+					// Skipping the hardening would skip the key exchange limit too.
+					return errors.New("post_quantum_only needs the sshd hardening, which this run would skip: " + r.result.HardenNote + ". Nothing has changed yet")
+				}
 			}
 		} else {
 			log(fmt.Sprintf("%d usable public key(s) authorized for %s", n, user))
@@ -296,10 +309,12 @@ func (r *Runner) hereCheckPath(ctx context.Context, log func(string)) error {
 }
 
 func (r *Runner) hereHardenSSH(ctx context.Context, log func(string)) error {
-	prev, err := remote.HardenSSHD(ctx, r.local, log)
+	prev, err := remote.HardenSSHD(ctx, r.local, r.o.Plan.PostQuantumOnly, log)
 	r.sshdPrev = prev
 	if err != nil {
-		_ = remote.RestoreSSHD(ctx, r.local, prev, log)
+		if !remote.SSHDUnchanged(err) {
+			_ = restoreSSHD(r.local, prev, log)
+		}
 		return err
 	}
 	// sshd -t ran before the reload; make sure the daemon is still there.
@@ -309,26 +324,27 @@ func (r *Runner) hereHardenSSH(ctx context.Context, log func(string)) error {
 			break
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return revertInterrupted(r.local, r.sshdPrev, ctx.Err(), log)
 		}
 		if time.Now().After(deadline) {
 			log("sshd is not running after the reload, reverting the change")
-			if rerr := remote.RestoreSSHD(ctx, r.local, r.sshdPrev, log); rerr != nil {
+			if rerr := restoreSSHD(r.local, r.sshdPrev, log); rerr != nil {
 				return fmt.Errorf("sshd did not come back and the revert failed too: %w", rerr)
 			}
 			return errors.New("sshd did not come back after the reload; the hardening was reverted")
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return revertInterrupted(r.local, r.sshdPrev, ctx.Err(), log)
 		case <-time.After(time.Second):
 		}
 	}
 	log("sshd reloaded with password login off")
-	if err := verifyKeysOnly(ctx, r.local, r.o.Plan.Server.User, r.result.AdminAddress, r.facts.SSHPort, r.sshdPrev, log); err != nil {
+	if err := verifyHardening(ctx, r.local, r.o.Plan, r.result.AdminAddress, r.facts.SSHPort, r.sshdPrev, log); err != nil {
 		return err
 	}
 	r.result.Hardened = true
+	r.result.PostQuantumOnly = r.o.Plan.PostQuantumOnly
 	return nil
 }
 

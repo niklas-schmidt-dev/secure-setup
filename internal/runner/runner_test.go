@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -323,6 +324,7 @@ func TestTailnetAddr(t *testing.T) {
 type lockdownHost struct {
 	fakeHost
 	table, enabled, tsState, tsSSH, passwords string
+	tsPeers                                   string // the "Peer" object of tailscale status, "" for none
 	tunnelDown                                bool
 	written                                   map[string]string
 }
@@ -337,6 +339,9 @@ func (h *lockdownHost) Output(_ context.Context, cmd string) (string, error) {
 	case strings.HasPrefix(cmd, "systemctl is-enabled nftables"):
 		return h.enabled, nil
 	case cmd == "tailscale status --json":
+		if h.tsPeers != "" {
+			return `{"BackendState":"` + h.tsState + `","Peer":` + h.tsPeers + `}`, nil
+		}
 		return `{"BackendState":"` + h.tsState + `"}`, nil
 	case cmd == "tailscale debug prefs":
 		return `{"RunSSH": ` + h.tsSSH + `}`, nil
@@ -591,4 +596,161 @@ func TestPublicPortsNeverOpenSSH(t *testing.T) {
 
 func before(steps []string, a, b string) bool {
 	return slices.Index(steps, a) >= 0 && slices.Index(steps, a) < slices.Index(steps, b)
+}
+
+// A run over SSH says whether its own connection is post-quantum. A
+// post_quantum_only plan stops there before anything changes.
+func TestCheckKeyExchange(t *testing.T) {
+	for name, c := range map[string]struct {
+		kex     string
+		pqOnly  bool
+		wantErr bool
+		want    string
+	}{
+		"post-quantum":                    {kex: "mlkem768x25519-sha256", want: "key exchange mlkem768x25519-sha256: post-quantum"},
+		"post-quantum, post_quantum_only": {kex: "mlkem768x25519-sha256", pqOnly: true, want: "post-quantum"},
+		"classical":                       {kex: "curve25519-sha256", want: "curve25519-sha256 is not post-quantum: the server's sshd does not offer mlkem768x25519-sha256"},
+		"classical, post_quantum_only":    {kex: "curve25519-sha256", pqOnly: true, wantErr: true},
+	} {
+		p := plan.Default()
+		p.PostQuantumOnly = c.pqOnly
+		var got []Event
+		r := New(Options{Plan: &p, Report: func(e Event) { got = append(got, e) }})
+		err := r.checkKeyExchange(c.kex, func(s string) { got = append(got, Event{Kind: Log, Text: s}) })
+		if c.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "post_quantum_only needs") || !strings.Contains(err.Error(), "Nothing has changed yet") {
+				t.Errorf("%s: err %v", name, err)
+			}
+			continue
+		}
+		if err != nil || len(got) != 1 || got[0].Kind != Log || !strings.Contains(got[0].Text, c.want) {
+			t.Errorf("%s: err %v, events %+v", name, err, got)
+		}
+		if r.result.KeyExchange != c.kex {
+			t.Errorf("%s: result key exchange %q", name, r.result.KeyExchange)
+		}
+	}
+}
+
+// kexSession is a connection with a known key exchange.
+type kexSession struct {
+	fakeHost
+	kex string
+}
+
+func (h kexSession) KeyExchange() string { return h.kex }
+
+// The session that carries the tunnel token is the one that is checked:
+// a classical one is pointed out, and post_quantum_only does not send the
+// token over it at all. A run on the server itself sends nothing.
+func TestCheckTokenTransport(t *testing.T) {
+	for name, c := range map[string]struct {
+		host           remote.Host
+		pqOnly, token  bool
+		wantErr, alert bool
+	}{
+		"post-quantum session":         {host: kexSession{kex: "mlkem768x25519-sha256"}, token: true},
+		"classical session":            {host: kexSession{kex: "curve25519-sha256"}, token: true, alert: true},
+		"classical, post_quantum_only": {host: kexSession{kex: "curve25519-sha256"}, token: true, pqOnly: true, wantErr: true},
+		"classical, token kept":        {host: kexSession{kex: "curve25519-sha256"}},
+		"on the server itself":         {host: fakeHost{}, token: true, pqOnly: true},
+	} {
+		p := plan.Default()
+		p.PostQuantumOnly = c.pqOnly
+		p.Firewall.CloudflareTunnel, p.Firewall.WebPorts = true, nil
+		if c.token {
+			p.Firewall.TunnelToken = "eyJhIjoiYiJ9-token"
+		}
+		var got []Event
+		r := New(Options{Plan: &p, Report: func(e Event) { got = append(got, e) }})
+		err := r.checkTokenTransport(c.host)
+		if (err != nil) != c.wantErr || (err != nil && !strings.Contains(err.Error(), "the tunnel was not changed")) {
+			t.Errorf("%s: err %v", name, err)
+		}
+		alerted := len(got) == 1 && got[0].Kind == Attention && strings.Contains(got[0].Text, "curve25519-sha256, which is not post-quantum")
+		if alerted != c.alert || (!c.alert && len(got) != 0) {
+			t.Errorf("%s: events %+v", name, got)
+		}
+	}
+}
+
+// sshdHost answers the sshd checks of verifyHardening as a hardened sshd
+// with only hybrid key exchanges would, and records what it runs.
+type sshdHost struct {
+	scriptHost
+	writes *[]string
+}
+
+func (h sshdHost) Output(_ context.Context, cmd string) (string, error) {
+	switch {
+	case strings.Contains(cmd, "-T -C"):
+		return "passwordauthentication no\nkbdinteractiveauthentication no", nil
+	case strings.Contains(cmd, "kexalgorithms"):
+		return "mlkem768x25519-sha256,sntrup761x25519-sha512", nil
+	}
+	return "", nil
+}
+
+func (h sshdHost) WriteFile(_ context.Context, path string, _ []byte, _ string) error {
+	*h.writes = append(*h.writes, path)
+	return nil
+}
+
+// post_quantum_only asks the running sshd, not only its configuration: a
+// classical key exchange it still completes, or no answer at all, reverts
+// the hardening. So does an interruption before the check is done, with a
+// context of its own.
+func TestVerifyHardeningAsksRunningSSHD(t *testing.T) {
+	defer func(f func(context.Context, remote.Host, string, int) ([]string, string, error)) { runningSSHDKex = f }(runningSSHDKex)
+	p := plan.Default()
+	p.PostQuantumOnly = true
+	for name, c := range map[string]struct {
+		offered []string // nil: ML-KEM and NTRU Prime
+		takes   string
+		err     error
+		cancel  bool
+		want    string // "" for success
+	}{
+		"refused":         {},
+		"still taken":     {offered: []string{"mlkem768x25519-sha256", "diffie-hellman-group18-sha512"}, takes: "diffie-hellman-group18-sha512", want: "still accepts diffie-hellman-group18-sha512, which has no post-quantum part"},
+		"still offered":   {offered: []string{"mlkem768x25519-sha256", "diffie-hellman-group15-sha512"}, want: "still accepts diffie-hellman-group15-sha512"},
+		"NTRU Prime only": {offered: []string{"sntrup761x25519-sha512"}, want: "offers sntrup761x25519-sha512 but not mlkem768x25519-sha256, which secure-setup's own client needs"},
+		"no answer":       {err: errors.New("connection refused"), want: "connection refused"},
+		"interrupted":     {cancel: true, want: context.Canceled.Error()},
+	} {
+		var probed string
+		runningSSHDKex = func(ctx context.Context, _ remote.Host, laddr string, port int) ([]string, string, error) {
+			probed = net.JoinHostPort(laddr, strconv.Itoa(port))
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			if c.offered == nil {
+				return []string{"mlkem768x25519-sha256", "sntrup761x25519-sha512"}, c.takes, c.err
+			}
+			return c.offered, c.takes, c.err
+		}
+		var scripts, writes, logs []string
+		h := sshdHost{scriptHost: scriptHost{scripts: &scripts}, writes: &writes}
+		ctx, cancel := context.WithCancel(context.Background())
+		if c.cancel {
+			cancel()
+		}
+		err := verifyHardening(ctx, h, &p, "100.64.0.1", 22, "", func(s string) { logs = append(logs, s) })
+		cancel()
+		if probed != "100.64.0.1:22" {
+			t.Errorf("%s: probed %q", name, probed)
+		}
+		if c.want == "" {
+			if err != nil || len(scripts) != 0 {
+				t.Errorf("%s: err %v, scripts %q", name, err, scripts)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err %v", name, err)
+		}
+		if len(scripts) == 0 {
+			t.Errorf("%s: not reverted; logs %q", name, logs)
+		}
+	}
 }

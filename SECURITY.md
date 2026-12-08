@@ -81,6 +81,13 @@ including forced lockouts, and check that the server comes back.
   cloudflared as a file, never on a command line.
 - UDP 41641 is open to the world for direct Tailscale connections. That port
   only speaks authenticated WireGuard.
+- Traffic recorded today could be decrypted by a quantum computer later.
+  SSH, Tailscale (1.106 and later) and cloudflared use a hybrid
+  post-quantum key exchange where both ends support it. Each run names the
+  key exchange of its own connection and warns before the Cloudflare Tunnel
+  token, which does not expire, crosses a classical one; `post_quantum_only`
+  refuses classical key exchange instead. Which connections are protected on
+  which systems is in [post-quantum security](docs/post-quantum.md).
 - Releases are built by GitHub Actions from the tagged commit. In releases
   after v0.4.0, every archive carries a signed build provenance attestation
   (Sigstore, keyless), also attached to the release as `provenance.json`.

@@ -26,7 +26,7 @@ func TestEnableAutoUpdatesAPT(t *testing.T) {
 		t.Fatalf("note %q, err %v", note, err)
 	}
 	conf := h.files[AutoUpdatesAPT]
-	for _, want := range []string{`APT::Periodic::Update-Package-Lists "1";`, `APT::Periodic::Unattended-Upgrade "1";`, "Managed by secure-setup"} {
+	for _, want := range []string{`APT::Periodic::Update-Package-Lists "1";`, `APT::Periodic::Unattended-Upgrade "1";`, "Managed by secure-setup", `"origin=Tailscale";`, `"origin=cloudflared";`} {
 		if !strings.Contains(conf, want) {
 			t.Fatalf("%s lacks %q:\n%s", AutoUpdatesAPT, want, conf)
 		}
