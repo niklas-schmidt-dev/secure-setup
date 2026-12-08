@@ -283,22 +283,6 @@ func runningKexAnswer(out string) (offered []string, took string, err error) {
 	return offered, took, nil
 }
 
-// SSHDClassicalKex names a key exchange without a post-quantum part that
-// the running sshd on laddr:port takes or offers, or returns "" when there
-// is none. See RunningSSHDKex.
-func SSHDClassicalKex(ctx context.Context, c Host, laddr string, port int) (string, error) {
-	offered, took, err := RunningSSHDKex(ctx, c, laddr, port)
-	if err != nil || took != "" {
-		return took, err
-	}
-	for _, k := range offered {
-		if !sshx.IsPostQuantumKex(k) {
-			return k, nil
-		}
-	}
-	return "", nil
-}
-
 // kexMarker reports whether name is one of the protocol extensions that
 // ride along in the key exchange list (RFC 8308, OpenSSH's strict KEX)
 // rather than a key exchange.

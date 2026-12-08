@@ -105,8 +105,9 @@ secure-setup itself and current OpenSSH clients could not log in any more,
 so the run refuses. After the reload, a run over SSH logs in again with a
 new connection. Every run then checks sshd's effective list, and the
 server's own OpenSSH client asks the running sshd for a classical key
-exchange, which must be refused: a `KexAlgorithms` option on sshd's command
-line outranks the drop-in. That check stays on the server: it only goes to
+exchange, which must be refused, and the running sshd must still offer
+ML-KEM: a `KexAlgorithms` option on sshd's command line outranks the
+drop-in. That check stays on the server: it only goes to
 an address the server routes to itself, so nobody on the network can
 answer in sshd's place; it needs the ssh client
 (`openssh-client`), which comes with sshd on Debian and Ubuntu. If a

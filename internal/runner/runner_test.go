@@ -701,27 +701,33 @@ func (h sshdHost) WriteFile(_ context.Context, path string, _ []byte, _ string) 
 // the hardening. So does an interruption before the check is done, with a
 // context of its own.
 func TestVerifyHardeningAsksRunningSSHD(t *testing.T) {
-	defer func(f func(context.Context, remote.Host, string, int) (string, error)) { classicalKexOf = f }(classicalKexOf)
+	defer func(f func(context.Context, remote.Host, string, int) ([]string, string, error)) { runningSSHDKex = f }(runningSSHDKex)
 	p := plan.Default()
 	p.PostQuantumOnly = true
 	for name, c := range map[string]struct {
-		takes  string
-		err    error
-		cancel bool
-		want   string // "" for success
+		offered []string // nil: ML-KEM and NTRU Prime
+		takes   string
+		err     error
+		cancel  bool
+		want    string // "" for success
 	}{
-		"refused":        {},
-		"still accepted": {takes: "diffie-hellman-group18-sha512", want: "still takes diffie-hellman-group18-sha512, which has no post-quantum part"},
-		"no answer":      {err: errors.New("connection refused"), want: "connection refused"},
-		"interrupted":    {cancel: true, want: context.Canceled.Error()},
+		"refused":         {},
+		"still taken":     {offered: []string{"mlkem768x25519-sha256", "diffie-hellman-group18-sha512"}, takes: "diffie-hellman-group18-sha512", want: "still accepts diffie-hellman-group18-sha512, which has no post-quantum part"},
+		"still offered":   {offered: []string{"mlkem768x25519-sha256", "diffie-hellman-group15-sha512"}, want: "still accepts diffie-hellman-group15-sha512"},
+		"NTRU Prime only": {offered: []string{"sntrup761x25519-sha512"}, want: "offers sntrup761x25519-sha512 but not mlkem768x25519-sha256, which secure-setup's own client needs"},
+		"no answer":       {err: errors.New("connection refused"), want: "connection refused"},
+		"interrupted":     {cancel: true, want: context.Canceled.Error()},
 	} {
 		var probed string
-		classicalKexOf = func(ctx context.Context, _ remote.Host, laddr string, port int) (string, error) {
+		runningSSHDKex = func(ctx context.Context, _ remote.Host, laddr string, port int) ([]string, string, error) {
 			probed = net.JoinHostPort(laddr, strconv.Itoa(port))
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				return nil, "", ctx.Err()
 			}
-			return c.takes, c.err
+			if c.offered == nil {
+				return []string{"mlkem768x25519-sha256", "sntrup761x25519-sha512"}, c.takes, c.err
+			}
+			return c.offered, c.takes, c.err
 		}
 		var scripts, writes, logs []string
 		h := sshdHost{scriptHost: scriptHost{scripts: &scripts}, writes: &writes}

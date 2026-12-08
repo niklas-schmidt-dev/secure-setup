@@ -119,22 +119,22 @@ func sshVV(offer, took string) string {
 
 // The running sshd is asked from the server itself with every classical
 // key exchange its OpenSSH client knows: its own list comes back, and what
-// it takes, or offers beyond what the client speaks, is named. No answer,
-// or an address that is not this server's, is an error.
+// it takes. No answer, or an address that is not routed to this server
+// itself, is an error.
 func TestRunningSSHDKex(t *testing.T) {
 	const refused = "Unable to negotiate with 100.64.0.1 port 2222: no matching key exchange method found.\n"
 	for name, c := range map[string]struct {
-		laddr, answer   string
-		offered         []string
-		took, classical string
-		wantErr         string
+		laddr, answer string
+		offered       []string
+		took          string
+		wantErr       string
 	}{
 		"post-quantum only": {answer: sshVV("mlkem768x25519-sha256,sntrup761x25519-sha512,ext-info-s,kex-strict-s-v00@openssh.com", "(no match)") + refused,
 			offered: []string{"mlkem768x25519-sha256", "sntrup761x25519-sha512"}},
 		"curve25519 taken": {answer: sshVV("mlkem768x25519-sha256,curve25519-sha256,ext-info-s", "curve25519-sha256") + "root@100.64.0.1: Permission denied (publickey,password).\n",
-			offered: []string{"mlkem768x25519-sha256", "curve25519-sha256"}, took: "curve25519-sha256", classical: "curve25519-sha256"},
+			offered: []string{"mlkem768x25519-sha256", "curve25519-sha256"}, took: "curve25519-sha256"},
 		"offered only": {answer: sshVV("mlkem768x25519-sha256,diffie-hellman-group15-sha512,ext-info-s", "(no match)") + refused,
-			offered: []string{"mlkem768x25519-sha256", "diffie-hellman-group15-sha512"}, classical: "diffie-hellman-group15-sha512"},
+			offered: []string{"mlkem768x25519-sha256", "diffie-hellman-group15-sha512"}},
 		"not listening":   {answer: "ssh: connect to host 100.64.0.1 port 2222: Connection refused\n", wantErr: "no key exchange answer from sshd: ssh: connect to host 100.64.0.1 port 2222: Connection refused"},
 		"not this server": {laddr: "100.64.0.9", wantErr: "100.64.0.9 is not routed to this server itself"},
 	} {
@@ -146,10 +146,6 @@ func TestRunningSSHDKex(t *testing.T) {
 		offered, took, err := RunningSSHDKex(context.Background(), &shHost{}, laddr, 2222)
 		if !slices.Equal(offered, c.offered) || took != c.took || (err == nil) != (c.wantErr == "") || (err != nil && !strings.Contains(err.Error(), c.wantErr)) {
 			t.Errorf("%s: %q, %q, %v", name, offered, took, err)
-		}
-		classical, err := SSHDClassicalKex(context.Background(), &shHost{}, laddr, 2222)
-		if classical != c.classical || (err == nil) != (c.wantErr == "") {
-			t.Errorf("%s: classical %q, %v", name, classical, err)
 		}
 		a, _ := os.ReadFile(args)
 		if c.laddr != "" {

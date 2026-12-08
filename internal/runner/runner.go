@@ -879,8 +879,8 @@ func verifyHardening(ctx context.Context, host remote.Host, p *plan.Plan, laddr 
 		}
 		if err = remote.VerifyPostQuantumSSHD(ctx, host); err == nil {
 			log("sshd's effective policy: post-quantum key exchange only")
-			if err = refusesClassicalKex(ctx, host, laddr, port); err == nil {
-				log("the running sshd takes no classical key exchange (checked with a handshake)")
+			if err = checkRunningSSHD(ctx, host, laddr, port); err == nil {
+				log("the running sshd takes no classical key exchange and offers ML-KEM (checked with a handshake)")
 				return nil
 			}
 		}
@@ -895,21 +895,30 @@ func verifyHardening(ctx context.Context, host remote.Host, p *plan.Plan, laddr 
 	return fmt.Errorf("sshd hardening did not take effect and was reverted: %w", err)
 }
 
-// classicalKexOf asks a running sshd for a key exchange without a
-// post-quantum part; tests replace it.
-var classicalKexOf = remote.SSHDClassicalKex
+// runningSSHDKex asks the running sshd, from the server, which key
+// exchanges it offers and takes; tests replace it.
+var runningSSHDKex = remote.RunningSSHDKex
 
-// refusesClassicalKex checks the running sshd, not only its configuration:
-// a KexAlgorithms option on its command line, for example, outranks the
-// drop-in and survives a reload.
-func refusesClassicalKex(ctx context.Context, host remote.Host, laddr string, port int) error {
+// checkRunningSSHD checks the running sshd, not only its configuration: a
+// KexAlgorithms option on its command line, for example, outranks the
+// drop-in and survives a reload. It must accept no classical key exchange
+// and still offer ML-KEM, which secure-setup's own client needs.
+func checkRunningSSHD(ctx context.Context, host remote.Host, laddr string, port int) error {
 	addr := net.JoinHostPort(laddr, fmt.Sprint(port))
-	kex, err := classicalKexOf(ctx, host, laddr, port)
-	switch {
-	case err != nil:
-		return fmt.Errorf("ask sshd on %s for a classical key exchange: %w", addr, err)
-	case kex != "":
-		return fmt.Errorf("sshd on %s still takes %s, which has no post-quantum part, although its configuration offers none; a KexAlgorithms option on its command line would do that", addr, kex)
+	offered, took, err := runningSSHDKex(ctx, host, laddr, port)
+	if err != nil {
+		return fmt.Errorf("ask sshd on %s for its key exchanges: %w", addr, err)
+	}
+	for _, k := range offered {
+		if took == "" && !sshx.IsPostQuantumKex(k) {
+			took = k
+		}
+	}
+	if took != "" {
+		return fmt.Errorf("sshd on %s still accepts %s, which has no post-quantum part, although its configuration offers none; a KexAlgorithms option on its command line would do that", addr, took)
+	}
+	if !slices.Contains(offered, ssh.KeyExchangeMLKEM768X25519) {
+		return fmt.Errorf("the running sshd on %s offers %s but not %s, which secure-setup's own client needs, although its configuration offers it; a KexAlgorithms option on its command line would do that", addr, strings.Join(offered, ", "), ssh.KeyExchangeMLKEM768X25519)
 	}
 	return nil
 }
