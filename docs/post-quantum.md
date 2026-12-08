@@ -43,7 +43,10 @@ secure-setup status --host YOUR_TAILNET_IP
 
 The `Post-quantum` lines show what sshd accepts, the key exchange of the
 status connection itself, Tailscale's version and how many devices used the
-new handshake, and the tunnel's mode. Below the verdict, `Post-quantum
+new handshake, and the tunnel's mode. Where the configuration allows
+post-quantum key exchange only, status also asks the running sshd (from the
+server) and looks at how the running cloudflared was started, and says so
+when either does not match its configuration. Below the verdict, `Post-quantum
 advice` says what an update would bring. Advice is not a lockdown problem
 and does not change the exit status. `--json` reports the same under
 `post_quantum`.

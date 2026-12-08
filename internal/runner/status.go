@@ -55,6 +55,11 @@ type PostQuantum struct {
 	// "unknown" when sshd did not say.
 	SSHD    string   `json:"sshd"`
 	SSHDKex []string `json:"sshd_kex"` // what sshd offers, in its order
+	// SSHDRunning is what the running sshd did when asked for a classical
+	// key exchange, for SSHD "only": "refused", the key exchange it took
+	// (an option on its command line outranks the configuration), or
+	// "unknown" when it could not be asked.
+	SSHDRunning string `json:"sshd_running,omitempty"`
 	// Connection is the key exchange of the connection status came over.
 	Connection       string `json:"connection_kex,omitempty"`
 	TailscaleVersion string `json:"tailscale_version,omitempty"`
@@ -64,10 +69,13 @@ type PostQuantum struct {
 	TailscalePQPeers int `json:"tailscale_post_quantum_peers"`
 	// TailscalePeersUnknown is set when `tailscale status` did not answer,
 	// so the counts above say nothing.
-	TailscalePeersUnknown bool     `json:"tailscale_peers_unknown,omitempty"`
-	Cloudflared           string   `json:"cloudflared_version,omitempty"`
-	TunnelRequired        bool     `json:"tunnel_post_quantum_required"`
-	Notes                 []string `json:"notes"`
+	TailscalePeersUnknown bool   `json:"tailscale_peers_unknown,omitempty"`
+	Cloudflared           string `json:"cloudflared_version,omitempty"`
+	TunnelRequired        bool   `json:"tunnel_post_quantum_required"`
+	// TunnelRunning says whether the running cloudflared was started with
+	// the requirement; a unit changed since its start is not in effect.
+	TunnelRunning bool     `json:"tunnel_post_quantum_running"`
+	Notes         []string `json:"notes"`
 }
 
 // The versions that make a post-quantum key exchange by themselves.
@@ -80,7 +88,7 @@ const (
 // readPostQuantum describes what s and ts show of post-quantum key exchange;
 // conn is the status connection's key exchange ("" on the server itself).
 func readPostQuantum(s *remote.State, ts *remote.TSStatus, conn string) PostQuantum {
-	pq := PostQuantum{SSHDKex: s.SSHDKex, Connection: conn, TailscaleVersion: s.TailscaleVersion, Cloudflared: s.Cloudflared, TunnelRequired: s.TunnelPQ, Notes: []string{}}
+	pq := PostQuantum{SSHDKex: s.SSHDKex, Connection: conn, TailscaleVersion: s.TailscaleVersion, Cloudflared: s.Cloudflared, TunnelRequired: s.TunnelPQ, TunnelRunning: s.TunnelPQLive, Notes: []string{}}
 	if pq.SSHDKex == nil {
 		pq.SSHDKex = []string{}
 	}
@@ -132,6 +140,9 @@ func readPostQuantum(s *remote.State, ts *remote.TSStatus, conn string) PostQuan
 		case pq.TailscalePQPeers < pq.TailscalePeers:
 			note(fmt.Sprintf("%d of %d devices connected without the post-quantum WireGuard handshake: it needs Tailscale %s or later on both ends", pq.TailscalePeers-pq.TailscalePQPeers, pq.TailscalePeers, tailscalePQ))
 		}
+	}
+	if s.TunnelPQ && !s.TunnelPQLive {
+		note("the tunnel's unit requires a post-quantum key exchange, but the running cloudflared was started without that: `systemctl restart " + remote.TunnelUnit + "` puts it into effect")
 	}
 	if v := s.Cloudflared; s.TunnelUnit && v != "" {
 		switch {
@@ -197,6 +208,13 @@ func ReadStatus(ctx context.Context, host remote.Host) (*Status, error) {
 		conn = c.KeyExchange()
 	}
 	st.PostQuantum = readPostQuantum(s, ts, conn)
+	if st.PostQuantum.SSHD == "only" {
+		laddr := admin
+		if laddr == "" {
+			laddr = "127.0.0.1"
+		}
+		st.PostQuantum.askRunningSSHD(ctx, host, laddr, s.SSHPort)
+	}
 	if !s.TableLoaded && !s.Persisted && !s.Hardened && !s.TunnelUnit {
 		st.Problems = append(st.Problems, "nothing of secure-setup is in place on this server")
 		return st, nil
@@ -328,6 +346,22 @@ func (st *Status) Text() string {
 	return b.String()
 }
 
+// askRunningSSHD checks that the running sshd lives up to a configuration
+// that allows post-quantum key exchange only, as the hardening does.
+func (pq *PostQuantum) askRunningSSHD(ctx context.Context, host remote.Host, laddr string, port int) {
+	kex, err := classicalKexOf(ctx, host, laddr, port)
+	switch {
+	case err != nil:
+		pq.SSHDRunning = "unknown"
+		pq.Notes = append(pq.Notes, "sshd's configuration allows post-quantum key exchange only, but the running sshd could not be asked whether it does: "+shortErr(err))
+	case kex != "":
+		pq.SSHDRunning = kex
+		pq.Notes = append(pq.Notes, "sshd's configuration allows post-quantum key exchange only, but the running sshd takes "+kex+": an option on its command line (-o KexAlgorithms) outranks the configuration; start sshd without it")
+	default:
+		pq.SSHDRunning = "refused"
+	}
+}
+
 // lines adds the report's post-quantum lines, one per kind of connection.
 func (pq PostQuantum) lines(line func(k, v string), tunnel bool) {
 	v := "SSH: " + map[string]string{
@@ -336,6 +370,13 @@ func (pq PostQuantum) lines(line func(k, v string), tunnel bool) {
 		"none":    "classical key exchange only",
 		"unknown": "key exchange unknown",
 	}[pq.SSHD]
+	switch pq.SSHDRunning {
+	case "", "refused":
+	case "unknown":
+		v += " in its configuration (the running sshd could not be asked)"
+	default:
+		v += " in its configuration, but the running sshd takes " + pq.SSHDRunning
+	}
 	if pq.Connection != "" {
 		v += "; this connection " + pq.Connection
 	}
@@ -357,6 +398,8 @@ func (pq PostQuantum) lines(line func(k, v string), tunnel bool) {
 	if tunnel && pq.Cloudflared != "" {
 		v := "Tunnel: cloudflared " + pq.Cloudflared + ", "
 		switch {
+		case pq.TunnelRequired && !pq.TunnelRunning:
+			v += "post-quantum key exchange required by its unit, not yet by the running cloudflared"
 		case pq.TunnelRequired:
 			v += "post-quantum key exchange required"
 		case !remote.VersionAtLeast(pq.Cloudflared, cloudflaredPQQUIC):

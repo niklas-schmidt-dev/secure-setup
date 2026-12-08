@@ -46,6 +46,7 @@ type State struct {
 	TailscaleVersion string   // "1.106.4", "" when not installed
 	Cloudflared      string   // cloudflared's version, "" when not installed
 	TunnelPQ         bool     // the tunnel service refuses a classical key exchange
+	TunnelPQLive     bool     // the running cloudflared was started that way too
 	// CryptoPolicy is the system crypto policy ("DEFAULT") where it has a
 	// PQ sub-policy (RHEL 9 and its rebuilds, Fedora), else "".
 	CryptoPolicy string
@@ -78,12 +79,14 @@ if command -v tailscale >/dev/null 2>&1; then
 fi
 if command -v cloudflared >/dev/null 2>&1; then printf 'CLOUDFLARED=%s\n' "$(cloudflared --version 2>/dev/null | head -n 1)"; fi
 if grep -q -- '` + TunnelPostQuantumFlag + `' ` + unitDir + TunnelUnit + `.service 2>/dev/null; then echo TUNNEL_PQ=1; fi
+pid=$(systemctl show -p MainPID --value ` + TunnelUnit + `.service 2>/dev/null)
+if [ -n "$pid" ] && [ "$pid" != 0 ] && tr '\000' ' ' < /proc/"$pid"/cmdline 2>/dev/null | grep -q -- '` + TunnelPostQuantumFlag + `'; then echo TUNNEL_PQ_LIVE=1; fi
 if [ -f /usr/share/crypto-policies/policies/modules/PQ.pmod ]; then printf 'CRYPTO_POLICY=%s\n' "$(update-crypto-policies --show 2>/dev/null)"; fi
 if [ -f /var/run/reboot-required ] || { command -v needs-restarting >/dev/null 2>&1 && ! needs-restarting -r >/dev/null 2>&1; }; then echo REBOOT=1; fi
 if ` + AutoUpdatesOnTest + `; then echo AUTO_UPDATES=1; fi
 `
 
-var stateKeys = []string{"HOSTNAME", "PRETTY", "TABLE", "RULE", "CF4", "CF6", "NFT_BOOT", "PERSISTED", "ROLLBACK_PENDING", "ROLLED_BACK", "SYNC_TIMER", "SYNC_RESULT", "TUNNEL", "HARDENED", "SSHPORT", "TAILSCALE", "REBOOT", "AUTO_UPDATES", "SSHD_KEX", "TS_VERSION", "CLOUDFLARED", "TUNNEL_PQ", "CRYPTO_POLICY"}
+var stateKeys = []string{"HOSTNAME", "PRETTY", "TABLE", "RULE", "CF4", "CF6", "NFT_BOOT", "PERSISTED", "ROLLBACK_PENDING", "ROLLED_BACK", "SYNC_TIMER", "SYNC_RESULT", "TUNNEL", "HARDENED", "SSHPORT", "TAILSCALE", "REBOOT", "AUTO_UPDATES", "SSHD_KEX", "TS_VERSION", "CLOUDFLARED", "TUNNEL_PQ", "TUNNEL_PQ_LIVE", "CRYPTO_POLICY"}
 
 // ReadState reads the State of the server in one round trip.
 func ReadState(ctx context.Context, c Host) (*State, error) {
@@ -122,6 +125,7 @@ func ReadState(ctx context.Context, c Host) (*State, error) {
 		TailscaleVersion: version(kv["TS_VERSION"]),
 		Cloudflared:      version(kv["CLOUDFLARED"]),
 		TunnelPQ:         kv["TUNNEL_PQ"] == "1",
+		TunnelPQLive:     kv["TUNNEL_PQ_LIVE"] == "1",
 		CryptoPolicy:     kv["CRYPTO_POLICY"],
 	}
 	s.CloudflareV4, _ = strconv.Atoi(kv["CF4"])

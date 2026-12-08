@@ -3,6 +3,9 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -135,6 +138,7 @@ const openSSH10Kex = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x255
 // The report says per kind of connection how much is post-quantum, and gives
 // advice where an update would help, without calling that a lockdown problem.
 func TestStatusPostQuantum(t *testing.T) {
+	defer func(f func(context.Context, remote.Host, string, int) (string, error)) { classicalKexOf = f }(classicalKexOf)
 	tunnel := func(lines []string) []string {
 		return append(without(lines, "RULE=ip"), "TUNNEL=1")
 	}
@@ -143,6 +147,8 @@ func TestStatusPostQuantum(t *testing.T) {
 		lines     []string
 		kex       string
 		peers     string
+		running   string   // what the running sshd takes; "" for nothing
+		askErr    error    // asking the running sshd fails
 		want      []string // in the report
 		wantNotes []string // in the advice, in this order
 	}{
@@ -157,8 +163,23 @@ func TestStatusPostQuantum(t *testing.T) {
 			wantNotes: []string{"1 of 2 devices connected without the post-quantum WireGuard handshake"},
 		},
 		"post_quantum_only": {
-			lines: tunnel(append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512", "TS_VERSION=1.106.4", "CLOUDFLARED=cloudflared version 2026.12.0", "TUNNEL_PQ=1")),
-			want:  []string{"SSH: post-quantum key exchange only", "none connected lately", "post-quantum key exchange required"},
+			lines: tunnel(append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512", "TS_VERSION=1.106.4", "CLOUDFLARED=cloudflared version 2026.12.0", "TUNNEL_PQ=1", "TUNNEL_PQ_LIVE=1")),
+			want:  []string{"SSH: post-quantum key exchange only\n", "none connected lately", "post-quantum key exchange required\n"},
+		},
+		"post_quantum_only, not in effect": {
+			lines:   tunnel(append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512", "CLOUDFLARED=cloudflared version 2026.12.0", "TUNNEL_PQ=1")),
+			running: "curve25519-sha256",
+			want:    []string{"SSH: post-quantum key exchange only in its configuration, but the running sshd takes curve25519-sha256", "post-quantum key exchange required by its unit, not yet by the running cloudflared"},
+			wantNotes: []string{
+				"the running cloudflared was started without that: `systemctl restart secure-setup-cloudflared`",
+				"the running sshd takes curve25519-sha256: an option on its command line (-o KexAlgorithms) outranks the configuration",
+			},
+		},
+		"post_quantum_only, sshd not asked": {
+			lines:     append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256"),
+			askErr:    errors.New("no ssh client"),
+			want:      []string{"SSH: post-quantum key exchange only in its configuration (the running sshd could not be asked)"},
+			wantNotes: []string{"the running sshd could not be asked whether it does: no ssh client"},
 		},
 		"Ubuntu 24.04": {
 			lines: tunnel(append(lockedDown(), "SSHD_KEX=sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256", "TS_VERSION=1.104.7", "CLOUDFLARED=cloudflared version 2025.4.0")),
@@ -185,9 +206,17 @@ func TestStatusPostQuantum(t *testing.T) {
 			want:  []string{"SSH: post-quantum key exchange offered"},
 		},
 	} {
+		asked := ""
+		classicalKexOf = func(_ context.Context, _ remote.Host, laddr string, port int) (string, error) {
+			asked = net.JoinHostPort(laddr, strconv.Itoa(port))
+			return c.running, c.askErr
+		}
 		h := goodHost()
 		h.tsPeers = c.peers
 		st, err := ReadStatus(context.Background(), kexHost{statusHost{h, c.lines}, c.kex})
+		if only := strings.Contains(joined(c.lines), "SSHD_KEX=mlkem768x25519-sha256\n") || strings.Contains(joined(c.lines), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512\n"); only != (asked != "") {
+			t.Errorf("%s: asked the running sshd at %q", name, asked)
+		}
 		if err != nil || !st.OK {
 			t.Fatalf("%s: post-quantum advice made a problem: %v %q", name, err, st.Problems)
 		}
@@ -252,3 +281,5 @@ func TestPostQuantumTailscaleUnknown(t *testing.T) {
 		t.Error("devices unknown without Tailscale")
 	}
 }
+
+func joined(lines []string) string { return strings.Join(lines, "\n") + "\n" }
