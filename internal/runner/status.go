@@ -76,8 +76,11 @@ type PostQuantum struct {
 	// TunnelRunning is "yes" or "no" for whether the running cloudflared
 	// was started with the requirement (a unit changed since its start is
 	// not in effect), "stopped" when none runs, and "" when unknown.
-	TunnelRunning string   `json:"tunnel_post_quantum_running,omitempty"`
-	Notes         []string `json:"notes"`
+	TunnelRunning string `json:"tunnel_post_quantum_running,omitempty"`
+	// TunnelStale is set when cloudflared was updated but the running one
+	// still is the earlier binary: Cloudflared is the installed version.
+	TunnelStale bool     `json:"tunnel_binary_replaced,omitempty"`
+	Notes       []string `json:"notes"`
 }
 
 // The versions that make a post-quantum key exchange by themselves.
@@ -132,7 +135,7 @@ func kexClass(kex []string) string {
 // post-quantum key exchange; conn is the status connection's key exchange
 // ("" on the server itself).
 func readPostQuantum(s *remote.State, run runningSSHD, ts *remote.TSStatus, conn string) PostQuantum {
-	pq := PostQuantum{SSHDKex: s.SSHDKex, SSHDSource: "configuration", Connection: conn, TailscaleVersion: s.TailscaleVersion, Cloudflared: s.Cloudflared, TunnelRequired: s.TunnelPQ, TunnelRunning: s.TunnelPQRunning, Notes: []string{}}
+	pq := PostQuantum{SSHDKex: s.SSHDKex, SSHDSource: "configuration", Connection: conn, TailscaleVersion: s.TailscaleVersion, Cloudflared: s.Cloudflared, TunnelRequired: s.TunnelPQ, TunnelRunning: s.TunnelPQRunning, TunnelStale: s.TunnelStale, Notes: []string{}}
 	note := func(n string) { pq.Notes = append(pq.Notes, n) }
 	if run.err != nil {
 		pq.SSHDAskError = shortErr(run.err)
@@ -195,6 +198,9 @@ func readPostQuantum(s *remote.State, run runningSSHD, ts *remote.TSStatus, conn
 	}
 	if s.TunnelPQ && s.TunnelPQRunning == "no" {
 		note("the tunnel's unit requires a post-quantum key exchange, but the running cloudflared was started without that: `systemctl restart " + remote.TunnelUnit + "` puts it into effect")
+	}
+	if s.TunnelUnit && s.TunnelStale {
+		note("cloudflared was updated, but the running cloudflared still is the binary from before; what the tunnel line says about " + orUnknown(s.Cloudflared) + " holds after `systemctl restart " + remote.TunnelUnit + "`")
 	}
 	if v := s.Cloudflared; s.TunnelUnit && v != "" {
 		switch {
@@ -426,6 +432,9 @@ func (pq PostQuantum) lines(line func(k, v string), tunnel bool) {
 	}
 	if tunnel && pq.Cloudflared != "" {
 		v := "Tunnel: cloudflared " + pq.Cloudflared + ", "
+		if pq.TunnelStale {
+			v = "Tunnel: cloudflared " + pq.Cloudflared + " installed, not yet running; once restarted, "
+		}
 		switch {
 		case pq.TunnelRequired && pq.TunnelRunning == "yes":
 			v += "post-quantum key exchange required"

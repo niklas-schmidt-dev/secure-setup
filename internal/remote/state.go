@@ -50,6 +50,7 @@ type State struct {
 	// was started with the requirement, "stopped" when none runs, and ""
 	// when its command line could not be read.
 	TunnelPQRunning string
+	TunnelStale     bool // the running cloudflared's binary was replaced since it started
 	// CryptoPolicy is the system crypto policy ("DEFAULT") where it has a
 	// PQ sub-policy (RHEL 9 and its rebuilds, Fedora), else "".
 	CryptoPolicy string
@@ -83,11 +84,15 @@ fi
 if command -v cloudflared >/dev/null 2>&1; then printf 'CLOUDFLARED=%s\n' "$(cloudflared --version 2>/dev/null | head -n 1)"; fi
 if grep -q -- '` + TunnelPostQuantumFlag + `' ` + unitDir + TunnelUnit + `.service 2>/dev/null; then echo TUNNEL_PQ=1; fi
 if [ -f ` + unitDir + TunnelUnit + `.service ]; then
-	pid=$(systemctl show -p MainPID --value ` + TunnelUnit + `.service 2>/dev/null)
+	pid=$(systemctl show -p MainPID --value ` + TunnelUnit + `.service 2>/dev/null) || pid=
 	if [ "$pid" = 0 ]; then
 		echo TUNNEL_PQ_RUNNING=stopped
-	elif [ -n "$pid" ] && cmd=$(tr '\000' ' ' 2>/dev/null </proc/"$pid"/cmdline) && [ -n "$cmd" ]; then
-		case "$cmd" in *' ` + TunnelPostQuantumFlag + ` '*) echo TUNNEL_PQ_RUNNING=yes ;; *) echo TUNNEL_PQ_RUNNING=no ;; esac
+	elif [ -n "$pid" ]; then
+		if cmd=$(tr '\000' ' ' 2>/dev/null </proc/"$pid"/cmdline) && [ -n "$cmd" ]; then
+			case "$cmd" in *' ` + TunnelPostQuantumFlag + ` '*) echo TUNNEL_PQ_RUNNING=yes ;; *) echo TUNNEL_PQ_RUNNING=no ;; esac
+		fi
+		# An update replaces the binary; the running one is then the old one.
+		case "$(readlink /proc/"$pid"/exe 2>/dev/null || true)" in *' (deleted)') echo TUNNEL_STALE=1 ;; esac
 	fi
 fi
 if [ -f /usr/share/crypto-policies/policies/modules/PQ.pmod ]; then printf 'CRYPTO_POLICY=%s\n' "$(update-crypto-policies --show 2>/dev/null)"; fi
@@ -95,7 +100,7 @@ if [ -f /var/run/reboot-required ] || { command -v needs-restarting >/dev/null 2
 if ` + AutoUpdatesOnTest + `; then echo AUTO_UPDATES=1; fi
 `
 
-var stateKeys = []string{"HOSTNAME", "PRETTY", "TABLE", "RULE", "CF4", "CF6", "NFT_BOOT", "PERSISTED", "ROLLBACK_PENDING", "ROLLED_BACK", "SYNC_TIMER", "SYNC_RESULT", "TUNNEL", "HARDENED", "SSHPORT", "TAILSCALE", "REBOOT", "AUTO_UPDATES", "SSHD_KEX", "TS_VERSION", "CLOUDFLARED", "TUNNEL_PQ", "TUNNEL_PQ_RUNNING", "CRYPTO_POLICY"}
+var stateKeys = []string{"HOSTNAME", "PRETTY", "TABLE", "RULE", "CF4", "CF6", "NFT_BOOT", "PERSISTED", "ROLLBACK_PENDING", "ROLLED_BACK", "SYNC_TIMER", "SYNC_RESULT", "TUNNEL", "HARDENED", "SSHPORT", "TAILSCALE", "REBOOT", "AUTO_UPDATES", "SSHD_KEX", "TS_VERSION", "CLOUDFLARED", "TUNNEL_PQ", "TUNNEL_PQ_RUNNING", "TUNNEL_STALE", "CRYPTO_POLICY"}
 
 // ReadState reads the State of the server in one round trip.
 func ReadState(ctx context.Context, c Host) (*State, error) {
@@ -135,6 +140,7 @@ func ReadState(ctx context.Context, c Host) (*State, error) {
 		Cloudflared:      version(kv["CLOUDFLARED"]),
 		TunnelPQ:         kv["TUNNEL_PQ"] == "1",
 		TunnelPQRunning:  kv["TUNNEL_PQ_RUNNING"],
+		TunnelStale:      kv["TUNNEL_STALE"] == "1",
 		CryptoPolicy:     kv["CRYPTO_POLICY"],
 	}
 	s.CloudflareV4, _ = strconv.Atoi(kv["CF4"])

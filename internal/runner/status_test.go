@@ -341,3 +341,22 @@ func TestPostQuantumTunnelRunning(t *testing.T) {
 		}
 	}
 }
+
+// After an update the installed cloudflared is not the running one yet:
+// the tunnel line says so, and a restart is advised.
+func TestPostQuantumTunnelStale(t *testing.T) {
+	s := &remote.State{TunnelUnit: true, TunnelStale: true, Cloudflared: "2026.12.0"}
+	pq := readPostQuantum(s, runningSSHD{}, nil, "")
+	var got string
+	pq.lines(func(_, v string) {
+		if strings.HasPrefix(v, "Tunnel:") {
+			got = v
+		}
+	}, true)
+	if got != "Tunnel: cloudflared 2026.12.0 installed, not yet running; once restarted, post-quantum key exchange preferred" {
+		t.Errorf("line %q", got)
+	}
+	if len(pq.Notes) != 1 || !strings.Contains(pq.Notes[0], "the running cloudflared still is the binary from before") || !strings.Contains(pq.Notes[0], "systemctl restart secure-setup-cloudflared") {
+		t.Errorf("notes %q", pq.Notes)
+	}
+}
