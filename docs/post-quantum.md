@@ -90,7 +90,8 @@ A top-level plan field, off by default. With it:
   (`KexAlgorithms` in `00-secure-setup.conf`); a client without one is
   refused with "no matching key exchange method found";
 - cloudflared runs with `--post-quantum`: the tunnel stays down rather than
-  connect without a post-quantum key exchange;
+  connect without a post-quantum key exchange. A cloudflared too old to know
+  the flag is refused before the tunnel is touched;
 - a run over SSH stops before it changes anything when its own connection
   is not post-quantum; `secure-setup here` checks sshd the same way.
 
@@ -98,8 +99,11 @@ It needs `ssh.harden`, because the limit is part of the same sshd drop-in,
 and sshd must offer `mlkem768x25519-sha256`: with NTRU Prime alone,
 secure-setup itself and current OpenSSH clients could not log in any more,
 so the run refuses. After the reload, a run over SSH logs in again with a
-new connection, and every run checks sshd's effective list; if a classical
-key exchange is still offered, the change is reverted.
+new connection. Every run then checks sshd's effective list and asks the
+running sshd for a handshake with classical key exchange only, which must be
+refused: a `KexAlgorithms` option on sshd's command line outranks the
+drop-in. If a classical key exchange still works, the change is reverted.
+The Cloudflare Tunnel token is only sent over a post-quantum session.
 
 Before you turn it on, check every client that logs in: deploy tools, CI
 jobs, IDE remotes, phone apps. Each needs ML-KEM or NTRU Prime. OpenSSH 9.0
