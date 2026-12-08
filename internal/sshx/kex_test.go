@@ -2,6 +2,7 @@ package sshx
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,43 @@ func TestKeyExchangeReported(t *testing.T) {
 	var none *Client
 	if none.KeyExchange() != "" {
 		t.Fatal("a missing connection reported a key exchange")
+	}
+}
+
+// The probe asks the running server: one that still takes a classical key
+// exchange is caught, one limited to hybrids is not, and a server that is
+// not there is an error rather than a pass.
+func TestAcceptsClassicalKex(t *testing.T) {
+	key := newSigner(t)
+	for name, c := range map[string]struct {
+		server []string
+		want   bool
+	}{
+		"x/crypto's defaults": {want: true},
+		"classical only":      {server: []string{ssh.KeyExchangeCurve25519}, want: true},
+		"ML-KEM only":         {server: []string{ssh.KeyExchangeMLKEM768X25519}},
+	} {
+		srv := startServerWith(t, func(cfg *ssh.ServerConfig) { cfg.KeyExchanges = c.server }, key)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		got, err := AcceptsClassicalKex(ctx, srv.addr)
+		cancel()
+		if err != nil || got != c.want {
+			t.Errorf("%s: accepts classical %v, %v; want %v", name, got, err, c.want)
+		}
+	}
+	for _, k := range classicalKex() {
+		if IsPostQuantumKex(k) {
+			t.Errorf("the probe offers %s", k)
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	if _, err := AcceptsClassicalKex(context.Background(), addr); err == nil {
+		t.Fatal("no error without a server")
 	}
 }
 

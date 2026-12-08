@@ -47,7 +47,7 @@ func TestSummaryKeyExchange(t *testing.T) {
 		want string
 	}{
 		{runner.Result{KeyExchange: "mlkem768x25519-sha256"}, "Key exchange             post-quantum (mlkem768x25519-sha256)"},
-		{runner.Result{KeyExchange: "curve25519-sha256"}, "curve25519-sha256, not post-quantum: the server's OpenSSH has no ML-KEM"},
+		{runner.Result{KeyExchange: "curve25519-sha256"}, "this run's connection used curve25519-sha256, which is not post-quantum"},
 		{runner.Result{KeyExchange: "mlkem768x25519-sha256", PostQuantumOnly: true}, "post-quantum only; sshd refuses classical key exchange"},
 		{runner.Result{Local: true, PostQuantumOnly: true}, "post-quantum only; sshd refuses classical key exchange"},
 	} {

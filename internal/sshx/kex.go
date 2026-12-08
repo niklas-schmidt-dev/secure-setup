@@ -1,7 +1,12 @@
 package sshx
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
 	"slices"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -36,4 +41,55 @@ func (c *Client) KeyExchange() string {
 		return m.Algorithms().KeyExchange
 	}
 	return ""
+}
+
+// classicalKex lists the key exchanges this package speaks that have no
+// post-quantum part, the insecure ones included.
+func classicalKex() []string {
+	var out []string
+	for _, k := range append(ssh.SupportedAlgorithms().KeyExchanges, ssh.InsecureAlgorithms().KeyExchanges...) {
+		if !IsPostQuantumKex(k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// errKexDone ends a probe once its key exchange has worked.
+var errKexDone = errors.New("key exchange completed")
+
+// AcceptsClassicalKex reports whether the SSH server at addr completes a key
+// exchange without a post-quantum part, by offering it nothing else. It
+// asks the running daemon, whatever its configuration files say. The probe
+// stops before the host key is checked; nothing is authenticated.
+func AcceptsClassicalKex(ctx context.Context, addr string) (bool, error) {
+	cfg := &ssh.ClientConfig{
+		User:            "secure-setup-probe",
+		Config:          ssh.Config{KeyExchanges: classicalKex()},
+		HostKeyCallback: func(string, net.Addr, ssh.PublicKey) error { return errKexDone },
+		Timeout:         dialTimeout,
+	}
+	d := net.Dialer{Timeout: dialTimeout}
+	nc, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false, fmt.Errorf("connect to %s: %w", addr, err)
+	}
+	defer nc.Close()
+	_ = nc.SetDeadline(time.Now().Add(dialTimeout))
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stop()
+	sc, _, _, err := ssh.NewClientConn(nc, addr, cfg)
+	var neg *ssh.AlgorithmNegotiationError
+	switch {
+	case err == nil: // the callback always fails; just in case
+		sc.Close()
+		return true, nil
+	case errors.Is(err, errKexDone):
+		return true, nil
+	case errors.As(err, &neg) && neg.What == "key exchange":
+		return false, nil
+	case ctx.Err() != nil:
+		return false, ctx.Err()
+	}
+	return false, fmt.Errorf("ssh handshake with %s: %w", addr, err)
 }

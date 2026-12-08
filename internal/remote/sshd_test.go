@@ -151,3 +151,36 @@ func (h *sshdOnlyHost) Output(ctx context.Context, cmd string) (string, error) {
 	}
 	return h.shHost.Output(ctx, cmd)
 }
+
+// post_quantum_only needs a cloudflared that knows --post-quantum. One that
+// does not is refused before the token file or the running tunnel changes.
+func TestSetupTunnelNeedsPostQuantumFlag(t *testing.T) {
+	for name, c := range map[string]struct {
+		help    string
+		wantErr bool
+	}{
+		"2026.12.0": {help: "   --post-quantum, --pq   When given creates an experimental post-quantum secure tunnel (default: false)"},
+		"2022.1.0":  {help: "   --protocol value   Protocol implementation to connect with Cloudflare's edge network.", wantErr: true},
+	} {
+		dir := t.TempDir()
+		script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'cloudflared version " + name + " (built 2026-01-01)'; exit 0; fi\necho '" + c.help + "'\n"
+		if err := os.WriteFile(filepath.Join(dir, "cloudflared"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		h := &shHost{}
+		err := SetupTunnel(context.Background(), h, "eyJhIjoiYiJ9", true, func(string) {})
+		if !c.wantErr {
+			if h.files[TunnelTokenPath] == "" || !strings.Contains(h.files[unitDir+TunnelUnit+".service"], "run --post-quantum") {
+				t.Errorf("%s: err %v, files %v", name, err, h.files)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "cloudflared version 2022.1.0 (built 2026-01-01)") || !strings.Contains(err.Error(), "does not know --post-quantum") {
+			t.Errorf("%s: err %v", name, err)
+		}
+		if len(h.files) != 0 || len(h.scripts) != 0 {
+			t.Errorf("%s: changed the server anyway: %v %v", name, h.files, h.scripts)
+		}
+	}
+}

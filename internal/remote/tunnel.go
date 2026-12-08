@@ -100,6 +100,14 @@ func orNone(s string) string {
 // --post-quantum, which refuses the fallback: the tunnel stays down rather
 // than connecting without a post-quantum key exchange.
 func SetupTunnel(ctx context.Context, c Host, token string, pqOnly bool, onLine func(string)) error {
+	// An older cloudflared that does not know the flag would fail to start;
+	// checked before the token or a running tunnel is touched.
+	if pqOnly {
+		if _, err := c.Output(ctx, "cloudflared tunnel run --help 2>&1 | grep -e '"+TunnelPostQuantumFlag+"' >/dev/null"); err != nil {
+			v, _ := c.Output(ctx, "cloudflared --version 2>&1")
+			return fmt.Errorf("this cloudflared (%s) does not know %s, so the tunnel was left as it is; update cloudflared and run again", Printable(strings.SplitN(strings.TrimSpace(v), "\n", 2)[0]), TunnelPostQuantumFlag)
+		}
+	}
 	if token != "" {
 		if err := c.WriteFile(ctx, TunnelTokenPath, []byte(strings.TrimSpace(token)+"\n"), "0600"); err != nil {
 			return err

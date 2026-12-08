@@ -229,3 +229,26 @@ func TestVersionAtLeast(t *testing.T) {
 		}
 	}
 }
+
+// When `tailscale status` does not answer, the report says the devices are
+// unknown instead of claiming that none connected lately.
+func TestPostQuantumTailscaleUnknown(t *testing.T) {
+	s := &remote.State{TailscaleVersion: "1.106.4"}
+	for name, c := range map[string]struct {
+		ts   *remote.TSStatus
+		want string
+	}{
+		"no answer":  {want: "which devices used it is unknown (`tailscale status` did not answer)"},
+		"no devices": {ts: &remote.TSStatus{}, want: "none connected lately"},
+	} {
+		pq := readPostQuantum(s, c.ts, "")
+		var text []string
+		pq.lines(func(_, v string) { text = append(text, v) }, false)
+		if got := strings.Join(text, "\n"); !strings.Contains(got, c.want) || pq.TailscalePeersUnknown != (c.ts == nil) {
+			t.Errorf("%s: %q, unknown %v", name, got, pq.TailscalePeersUnknown)
+		}
+	}
+	if pq := readPostQuantum(&remote.State{}, nil, ""); pq.TailscalePeersUnknown {
+		t.Error("devices unknown without Tailscale")
+	}
+}

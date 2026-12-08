@@ -1069,7 +1069,7 @@ func Summary(p *plan.Plan, r *runner.Result) string {
 	case sshx.IsPostQuantumKex(r.KeyExchange):
 		line("Key exchange", "post-quantum ("+r.KeyExchange+")")
 	default:
-		warn("Key exchange", r.KeyExchange+", not post-quantum: the server's OpenSSH has no ML-KEM (9.9 or later)")
+		warn("Key exchange", "this run's connection used "+r.KeyExchange+", which is not post-quantum; `secure-setup status` shows what sshd offers and how to add ML-KEM")
 	}
 	switch {
 	case r.TailscaleSSH == "on":

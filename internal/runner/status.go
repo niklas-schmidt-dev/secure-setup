@@ -60,11 +60,14 @@ type PostQuantum struct {
 	TailscaleVersion string `json:"tailscale_version,omitempty"`
 	// TailscalePeers counts the devices with a WireGuard session now or
 	// last time, TailscalePQPeers those whose handshake was post-quantum.
-	TailscalePeers   int      `json:"tailscale_peers"`
-	TailscalePQPeers int      `json:"tailscale_post_quantum_peers"`
-	Cloudflared      string   `json:"cloudflared_version,omitempty"`
-	TunnelRequired   bool     `json:"tunnel_post_quantum_required"`
-	Notes            []string `json:"notes"`
+	TailscalePeers   int `json:"tailscale_peers"`
+	TailscalePQPeers int `json:"tailscale_post_quantum_peers"`
+	// TailscalePeersUnknown is set when `tailscale status` did not answer,
+	// so the counts above say nothing.
+	TailscalePeersUnknown bool     `json:"tailscale_peers_unknown,omitempty"`
+	Cloudflared           string   `json:"cloudflared_version,omitempty"`
+	TunnelRequired        bool     `json:"tunnel_post_quantum_required"`
+	Notes                 []string `json:"notes"`
 }
 
 // The versions that make a post-quantum key exchange by themselves.
@@ -108,7 +111,9 @@ func readPostQuantum(s *remote.State, ts *remote.TSStatus, conn string) PostQuan
 	default:
 		note("sshd offers NTRU Prime but no ML-KEM key exchange: plain ssh from OpenSSH 9.0 or later is post-quantum here, secure-setup's own connections are not. OpenSSH 9.9 or later adds ML-KEM (Debian 13, Ubuntu 26.04, RHEL 10)")
 	}
-	if ts != nil {
+	if ts == nil {
+		pq.TailscalePeersUnknown = s.TailscaleVersion != ""
+	} else {
 		for _, n := range ts.Peer {
 			switch n.SessionProtocol() {
 			case "":
@@ -340,6 +345,8 @@ func (pq PostQuantum) lines(line func(k, v string), tunnel bool) {
 		switch {
 		case !remote.VersionAtLeast(pq.TailscaleVersion, tailscalePQ):
 			v += "no post-quantum handshake (" + tailscalePQ + " and later have it)"
+		case pq.TailscalePeersUnknown:
+			v += "post-quantum handshake with devices on " + tailscalePQ + " or later; which devices used it is unknown (`tailscale status` did not answer)"
 		case pq.TailscalePeers == 0:
 			v += "post-quantum handshake with devices on " + tailscalePQ + " or later; none connected lately"
 		default:

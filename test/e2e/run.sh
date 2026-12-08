@@ -126,13 +126,16 @@ ssh_cli() { d exec "$cli" ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o Us
 if [ "$pq" = 1 ]; then
 	grep -q "key exchange mlkem768x25519-sha256: post-quantum" /tmp/e2e-run1.log || fail "run 1 did not report its post-quantum key exchange"
 	grep -q "sshd's effective policy: post-quantum key exchange only" /tmp/e2e-run1.log || fail "run 1 did not verify that sshd accepts post-quantum key exchange only"
+	grep -q "a handshake that offers only classical key exchange is refused" /tmp/e2e-run1.log || fail "run 1 did not ask the running sshd for a classical key exchange"
 	kex=$(d exec "$srv" sh -c 'sshd -T' | awk 'tolower($1)=="kexalgorithms"{print $2}')
 	case ",$kex," in *,curve25519-sha256,* | *ecdh-sha2* | *diffie-hellman*) fail "sshd still offers classical key exchange: $kex" ;; esac
 	# A client that knows classical key exchange only is refused; the
 	# client image's OpenSSH 9.2 still gets in, with NTRU Prime.
 	if out=$(ssh_cli -o KexAlgorithms=curve25519-sha256 "root@$prvip" true 2>&1); then fail "a classical key exchange was accepted"; fi
 	echo "$out" | grep -q "no matching key exchange method" || fail "a classical client failed for another reason: $out"
-	ssh_cli -v "root@$prvip" true 2>&1 | grep -q "kex: algorithm: sntrup761x25519-sha512" || fail "OpenSSH 9.2 did not log in with NTRU Prime"
+	# The debug line comes before the login, so the login must succeed too.
+	out=$(ssh_cli -v "root@$prvip" true 2>&1) || fail "OpenSSH 9.2 could not log in: $out"
+	echo "$out" | grep -q "kex: algorithm: sntrup761x25519-sha512" || fail "OpenSSH 9.2 did not use NTRU Prime: $out"
 	echo "   sshd: post-quantum key exchange only ($kex); a classical client is refused, OpenSSH 9.2 gets in with NTRU Prime"
 else
 	grep -q "key exchange curve25519-sha256 is not post-quantum: the server's sshd does not offer mlkem768x25519-sha256" /tmp/e2e-run1.log || fail "run 1 did not name its classical key exchange"
