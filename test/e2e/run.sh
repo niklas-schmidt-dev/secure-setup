@@ -169,6 +169,7 @@ else
 fi
 d exec "$cli" secure-setup status --host "$prvip" --key /root/.ssh/id_ed25519 --json >/tmp/e2e-status.json 2>/dev/null || fail "status --json failed"
 grep -q '"ok": true' /tmp/e2e-status.json && grep -q '"admin_address": "'"$prvip"'"' /tmp/e2e-status.json || { cat /tmp/e2e-status.json; fail "status --json lacks the verdict or the admin address"; }
+grep -q '"sshd_source": "running"' /tmp/e2e-status.json || { cat /tmp/e2e-status.json; fail "status did not ask the running sshd for its key exchanges"; }
 # Something breaks: status names it and exits with 1.
 d exec "$srv" systemctl disable -q nftables
 if d exec "$cli" secure-setup status -f /root/plan.json >/tmp/e2e-status-bad.log 2>&1; then cat /tmp/e2e-status-bad.log; fail "status missed a disabled nftables.service"; fi

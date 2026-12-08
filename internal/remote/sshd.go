@@ -208,17 +208,23 @@ func VerifyPostQuantumSSHD(ctx context.Context, c Host) error {
 	return nil
 }
 
-// SSHDClassicalKex asks the running sshd on laddr:port for a key exchange
-// without a post-quantum part and names the one it takes, or returns ""
-// when it takes none. The question comes from the server itself, with its
-// own OpenSSH client: that client speaks every key exchange OpenSSH has,
-// and the connection never leaves the server, so nobody on the network can
-// answer in sshd's place; over SSH, c is the run's authenticated session.
-// Unlike sshd -T, this sees options given on sshd's command line.
-func SSHDClassicalKex(ctx context.Context, c Host, laddr string, port int) (string, error) {
+// RunningSSHDKex asks the running sshd on laddr:port which key exchanges
+// it offers (protocol markers left out) and, offered classical key
+// exchanges only, which one it takes ("" when it refuses them all). Unlike
+// sshd -T, this sees options given on sshd's command line.
+//
+// The question comes from the server itself, with its own OpenSSH client,
+// which speaks every key exchange OpenSSH has. laddr must be one of the
+// server's own addresses, so the connection never leaves it and nobody on
+// the network can answer in sshd's place; over SSH, c is the run's
+// authenticated session.
+func RunningSSHDKex(ctx context.Context, c Host, laddr string, port int) (offered []string, took string, err error) {
+	if out, err := c.Output(ctx, "ip -o addr show to "+sshx.Quote(laddr)+" 2>/dev/null"); err != nil || strings.TrimSpace(out) == "" {
+		return nil, "", fmt.Errorf("%s is not an address of this server, so asking sshd there could reach another machine", laddr)
+	}
 	out, err := c.Output(ctx, "ssh -Q kex")
 	if err != nil {
-		return "", fmt.Errorf("the server's ssh client (openssh-client) is needed to ask its running sshd: %w", err)
+		return nil, "", fmt.Errorf("the server's ssh client (openssh-client) is needed to ask its running sshd: %w", err)
 	}
 	var classical []string
 	for _, k := range strings.Fields(out) {
@@ -229,45 +235,65 @@ func SSHDClassicalKex(ctx context.Context, c Host, laddr string, port int) (stri
 		}
 	}
 	if len(classical) == 0 {
-		return "", fmt.Errorf("the server's ssh client lists no classical key exchange to ask sshd with (%q)", out)
+		return nil, "", fmt.Errorf("the server's ssh client lists no classical key exchange to ask sshd with (%q)", out)
 	}
-	// No configuration and no authentication method: the answer is the key
-	// exchange, then a refused login. "; true" keeps that from failing.
-	out, err = c.Output(ctx, "ssh -v -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10 "+
+	// No configuration and no authentication method: the answer is sshd's
+	// list and the key exchange, then a refused login. "; true" keeps that
+	// from failing.
+	out, err = c.Output(ctx, "ssh -vv -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10 "+
 		"-o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o GSSAPIAuthentication=no -o HostbasedAuthentication=no "+
 		"-o KexAlgorithms="+strings.Join(classical, ",")+fmt.Sprintf(" -p %d ", port)+sshx.Quote(laddr)+" true 2>&1; true")
 	if err != nil {
-		return "", fmt.Errorf("ask sshd for a classical key exchange: %w", err)
+		return nil, "", fmt.Errorf("ask sshd for its key exchanges: %w", err)
 	}
-	return classicalKexAnswer(out)
+	return runningKexAnswer(out)
 }
 
-// classicalKexAnswer reads the ssh -v output of SSHDClassicalKex.
-func classicalKexAnswer(out string) (string, error) {
-	const offer = "Their offer: "
-	for _, l := range strings.Split(out, "\n") {
-		if _, k, ok := strings.Cut(l, "kex: algorithm: "); ok && strings.TrimSpace(k) != "(no match)" {
-			return strings.TrimSpace(k), nil
-		}
-		if !strings.Contains(l, "no matching key exchange method found") {
-			continue
-		}
-		// sshd's own list: a key exchange the client could not speak.
-		_, list, _ := strings.Cut(l, offer)
-		for _, k := range strings.Split(strings.TrimSpace(list), ",") {
-			if k != "" && !sshx.IsPostQuantumKex(k) && !kexMarker(k) {
-				return k, nil
+// runningKexAnswer reads the ssh -vv output of RunningSSHDKex.
+func runningKexAnswer(out string) (offered []string, took string, err error) {
+	lines := strings.Split(out, "\n")
+	seen := false
+	for i, l := range lines {
+		if strings.Contains(l, "peer server KEXINIT proposal") && i+1 < len(lines) {
+			if _, list, ok := strings.Cut(lines[i+1], "KEX algorithms: "); ok {
+				seen = true
+				for _, k := range strings.Split(strings.TrimSpace(list), ",") {
+					if k != "" && !kexMarker(k) {
+						offered = append(offered, k)
+					}
+				}
 			}
 		}
-		return "", nil
-	}
-	last := ""
-	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			last = l
+		if _, k, ok := strings.Cut(l, "kex: algorithm: "); ok && strings.TrimSpace(k) != "(no match)" {
+			took = strings.TrimSpace(k)
 		}
 	}
-	return "", fmt.Errorf("no key exchange answer from sshd: %s", Printable(last))
+	if !seen {
+		last := ""
+		for _, l := range lines {
+			if l = strings.TrimSpace(l); l != "" {
+				last = l
+			}
+		}
+		return nil, "", fmt.Errorf("no key exchange answer from sshd: %s", Printable(last))
+	}
+	return offered, took, nil
+}
+
+// SSHDClassicalKex names a key exchange without a post-quantum part that
+// the running sshd on laddr:port takes or offers, or returns "" when there
+// is none. See RunningSSHDKex.
+func SSHDClassicalKex(ctx context.Context, c Host, laddr string, port int) (string, error) {
+	offered, took, err := RunningSSHDKex(ctx, c, laddr, port)
+	if err != nil || took != "" {
+		return took, err
+	}
+	for _, k := range offered {
+		if !sshx.IsPostQuantumKex(k) {
+			return k, nil
+		}
+	}
+	return "", nil
 }
 
 // kexMarker reports whether name is one of the protocol extensions that

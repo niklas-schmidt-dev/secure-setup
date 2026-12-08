@@ -43,10 +43,11 @@ secure-setup status --host YOUR_TAILNET_IP
 
 The `Post-quantum` lines show what sshd accepts, the key exchange of the
 status connection itself, Tailscale's version and how many devices used the
-new handshake, and the tunnel's mode. Where the configuration allows
-post-quantum key exchange only, status also asks the running sshd (from the
-server) and looks at how the running cloudflared was started, and says so
-when either does not match its configuration. Below the verdict, `Post-quantum
+new handshake, and the tunnel's mode. What sshd accepts comes from the
+running sshd, asked from the server itself, so an option on sshd's command
+line shows too; when it cannot be asked, the line says that it shows sshd's
+configuration instead. For a tunnel that requires a post-quantum key
+exchange, status also looks at how the running cloudflared was started. Below the verdict, `Post-quantum
 advice` says what an update would bring. Advice is not a lockdown problem
 and does not change the exit status. `--json` reports the same under
 `post_quantum`.
@@ -105,8 +106,9 @@ so the run refuses. After the reload, a run over SSH logs in again with a
 new connection. Every run then checks sshd's effective list, and the
 server's own OpenSSH client asks the running sshd for a classical key
 exchange, which must be refused: a `KexAlgorithms` option on sshd's command
-line outranks the drop-in. That check stays on the server, so nobody on the
-network can answer in sshd's place; it needs the ssh client
+line outranks the drop-in. That check stays on the server and only goes to
+one of its own addresses, so nobody on the network can answer in sshd's
+place; it needs the ssh client
 (`openssh-client`), which comes with sshd on Debian and Ubuntu. If a
 classical key exchange still works, the change is reverted.
 The Cloudflare Tunnel token is only sent over a post-quantum session.

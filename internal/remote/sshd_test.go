@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -86,7 +87,8 @@ func TestHardenSSHDUnchanged(t *testing.T) {
 }
 
 // fakeSSHClient puts an ssh on PATH that lists OpenSSH 10.0's key exchanges
-// for -Q kex and otherwise prints answer and writes its arguments to args.
+// for -Q kex and otherwise prints answer and writes its arguments to args,
+// and an ip that knows 100.64.0.1 as this server's address.
 func fakeSSHClient(t *testing.T, answer string) (args string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -99,29 +101,62 @@ func fakeSSHClient(t *testing.T, answer string) (args string) {
 	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	ip := "#!/bin/sh\ncase \"$*\" in *100.64.0.1*) echo '5: tailscale0    inet 100.64.0.1/32 scope global tailscale0';; esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte(ip), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return args
 }
 
+// What OpenSSH 10.0's ssh -vv prints around the key exchange; offer is the
+// running sshd's list, took what it chose.
+func sshVV(offer, took string) string {
+	return "debug2: local client KEXINIT proposal\ndebug2: KEX algorithms: curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com\n" +
+		"debug2: peer server KEXINIT proposal\ndebug2: KEX algorithms: " + offer + "\ndebug1: kex: algorithm: " + took + "\n"
+}
+
 // The running sshd is asked from the server itself with every classical
-// key exchange its OpenSSH client knows; what sshd takes, or advertises
-// beyond what the client speaks, is named, and a missing answer is an
-// error. The answers are OpenSSH 10.0's.
-func TestSSHDClassicalKex(t *testing.T) {
+// key exchange its OpenSSH client knows: its own list comes back, and what
+// it takes, or offers beyond what the client speaks, is named. No answer,
+// or an address that is not this server's, is an error.
+func TestRunningSSHDKex(t *testing.T) {
+	const refused = "Unable to negotiate with 100.64.0.1 port 2222: no matching key exchange method found.\n"
 	for name, c := range map[string]struct {
-		answer, want, wantErr string
+		laddr, answer   string
+		offered         []string
+		took, classical string
+		wantErr         string
 	}{
-		"post-quantum only": {answer: "debug1: kex: algorithm: (no match)\nUnable to negotiate with 100.64.0.1 port 2222: no matching key exchange method found. Their offer: mlkem768x25519-sha256,sntrup761x25519-sha512,ext-info-s,kex-strict-s-v00@openssh.com\n"},
-		"curve25519 taken":  {answer: "debug1: kex: algorithm: curve25519-sha256\nroot@100.64.0.1: Permission denied (publickey,password).\n", want: "curve25519-sha256"},
-		"advertised only":   {answer: "debug1: kex: algorithm: (no match)\nUnable to negotiate with 100.64.0.1 port 2222: no matching key exchange method found. Their offer: mlkem768x25519-sha256,diffie-hellman-group15-sha512,ext-info-s\n", want: "diffie-hellman-group15-sha512"},
-		"not listening":     {answer: "ssh: connect to host 100.64.0.1 port 2222: Connection refused\n", wantErr: "no key exchange answer from sshd: ssh: connect to host 100.64.0.1 port 2222: Connection refused"},
+		"post-quantum only": {answer: sshVV("mlkem768x25519-sha256,sntrup761x25519-sha512,ext-info-s,kex-strict-s-v00@openssh.com", "(no match)") + refused,
+			offered: []string{"mlkem768x25519-sha256", "sntrup761x25519-sha512"}},
+		"curve25519 taken": {answer: sshVV("mlkem768x25519-sha256,curve25519-sha256,ext-info-s", "curve25519-sha256") + "root@100.64.0.1: Permission denied (publickey,password).\n",
+			offered: []string{"mlkem768x25519-sha256", "curve25519-sha256"}, took: "curve25519-sha256", classical: "curve25519-sha256"},
+		"offered only": {answer: sshVV("mlkem768x25519-sha256,diffie-hellman-group15-sha512,ext-info-s", "(no match)") + refused,
+			offered: []string{"mlkem768x25519-sha256", "diffie-hellman-group15-sha512"}, classical: "diffie-hellman-group15-sha512"},
+		"not listening":   {answer: "ssh: connect to host 100.64.0.1 port 2222: Connection refused\n", wantErr: "no key exchange answer from sshd: ssh: connect to host 100.64.0.1 port 2222: Connection refused"},
+		"not this server": {laddr: "100.64.0.9", wantErr: "100.64.0.9 is not an address of this server"},
 	} {
 		args := fakeSSHClient(t, c.answer)
-		got, err := SSHDClassicalKex(context.Background(), &shHost{}, "100.64.0.1", 2222)
-		if got != c.want || (err == nil) != (c.wantErr == "") || (err != nil && !strings.Contains(err.Error(), c.wantErr)) {
-			t.Errorf("%s: %q, %v", name, got, err)
+		laddr := c.laddr
+		if laddr == "" {
+			laddr = "100.64.0.1"
+		}
+		offered, took, err := RunningSSHDKex(context.Background(), &shHost{}, laddr, 2222)
+		if !slices.Equal(offered, c.offered) || took != c.took || (err == nil) != (c.wantErr == "") || (err != nil && !strings.Contains(err.Error(), c.wantErr)) {
+			t.Errorf("%s: %q, %q, %v", name, offered, took, err)
+		}
+		classical, err := SSHDClassicalKex(context.Background(), &shHost{}, laddr, 2222)
+		if classical != c.classical || (err == nil) != (c.wantErr == "") {
+			t.Errorf("%s: classical %q, %v", name, classical, err)
 		}
 		a, _ := os.ReadFile(args)
+		if c.laddr != "" {
+			if len(a) != 0 {
+				t.Errorf("%s: asked anyway: %s", name, a)
+			}
+			continue
+		}
 		if !strings.Contains(string(a), "KexAlgorithms=diffie-hellman-group14-sha256,diffie-hellman-group18-sha512,curve25519-sha256,curve25519-sha256@libssh.org -p 2222 100.64.0.1 true") || !strings.Contains(string(a), "-F none") {
 			t.Errorf("%s: ssh %s", name, a)
 		}

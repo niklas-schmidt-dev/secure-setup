@@ -138,7 +138,7 @@ const openSSH10Kex = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x255
 // The report says per kind of connection how much is post-quantum, and gives
 // advice where an update would help, without calling that a lockdown problem.
 func TestStatusPostQuantum(t *testing.T) {
-	defer func(f func(context.Context, remote.Host, string, int) (string, error)) { classicalKexOf = f }(classicalKexOf)
+	defer func(f func(context.Context, remote.Host, string, int) runningSSHD) { askSSHD = f }(askSSHD)
 	tunnel := func(lines []string) []string {
 		return append(without(lines, "RULE=ip"), "TUNNEL=1")
 	}
@@ -147,7 +147,8 @@ func TestStatusPostQuantum(t *testing.T) {
 		lines     []string
 		kex       string
 		peers     string
-		running   string   // what the running sshd takes; "" for nothing
+		running   []string // what the running sshd offers; nil: what SSHD_KEX says
+		took      string   // the classical key exchange it takes
 		askErr    error    // asking the running sshd fails
 		want      []string // in the report
 		wantNotes []string // in the advice, in this order
@@ -163,23 +164,28 @@ func TestStatusPostQuantum(t *testing.T) {
 			wantNotes: []string{"1 of 2 devices connected without the post-quantum WireGuard handshake"},
 		},
 		"post_quantum_only": {
-			lines: tunnel(append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512", "TS_VERSION=1.106.4", "CLOUDFLARED=cloudflared version 2026.12.0", "TUNNEL_PQ=1", "TUNNEL_PQ_LIVE=1")),
+			lines: tunnel(append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512", "TS_VERSION=1.106.4", "CLOUDFLARED=cloudflared version 2026.12.0", "TUNNEL_PQ=1", "TUNNEL_PQ_RUNNING=yes")),
 			want:  []string{"SSH: post-quantum key exchange only\n", "none connected lately", "post-quantum key exchange required\n"},
 		},
 		"post_quantum_only, not in effect": {
-			lines:   tunnel(append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512", "CLOUDFLARED=cloudflared version 2026.12.0", "TUNNEL_PQ=1")),
-			running: "curve25519-sha256",
-			want:    []string{"SSH: post-quantum key exchange only in its configuration, but the running sshd takes curve25519-sha256", "post-quantum key exchange required by its unit, not yet by the running cloudflared"},
+			lines:   tunnel(append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512", "CLOUDFLARED=cloudflared version 2026.12.0", "TUNNEL_PQ=1", "TUNNEL_PQ_RUNNING=no")),
+			running: []string{"mlkem768x25519-sha256", "curve25519-sha256"}, took: "curve25519-sha256",
+			want: []string{"SSH: post-quantum key exchange offered, classical still accepted\n", "post-quantum key exchange required by its unit, not yet by the running cloudflared"},
 			wantNotes: []string{
+				"the running sshd offers mlkem768x25519-sha256, curve25519-sha256, not what its configuration says (mlkem768x25519-sha256, sntrup761x25519-sha512): an option on sshd's command line (-o KexAlgorithms) outranks the configuration",
 				"the running cloudflared was started without that: `systemctl restart secure-setup-cloudflared`",
-				"the running sshd takes curve25519-sha256: an option on its command line (-o KexAlgorithms) outranks the configuration",
 			},
 		},
-		"post_quantum_only, sshd not asked": {
-			lines:     append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256"),
-			askErr:    errors.New("no ssh client"),
-			want:      []string{"SSH: post-quantum key exchange only in its configuration (the running sshd could not be asked)"},
-			wantNotes: []string{"the running sshd could not be asked whether it does: no ssh client"},
+		"classical override of a default configuration": {
+			lines:   append(lockedDown(), "SSHD_KEX="+openSSH10Kex),
+			running: []string{"curve25519-sha256"}, took: "curve25519-sha256",
+			want:      []string{"SSH: classical key exchange only\n"},
+			wantNotes: []string{"the running sshd offers curve25519-sha256, not what its configuration says", "sshd offers no post-quantum key exchange"},
+		},
+		"sshd not asked": {
+			lines:  append(lockedDown(), "SSHD_KEX=mlkem768x25519-sha256"),
+			askErr: errors.New("no ssh client"),
+			want:   []string{"SSH: post-quantum key exchange only (sshd's configuration; the running sshd could not be asked: no ssh client)"},
 		},
 		"Ubuntu 24.04": {
 			lines: tunnel(append(lockedDown(), "SSHD_KEX=sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256", "TS_VERSION=1.104.7", "CLOUDFLARED=cloudflared version 2025.4.0")),
@@ -207,15 +213,18 @@ func TestStatusPostQuantum(t *testing.T) {
 		},
 	} {
 		asked := ""
-		classicalKexOf = func(_ context.Context, _ remote.Host, laddr string, port int) (string, error) {
+		askSSHD = func(_ context.Context, _ remote.Host, laddr string, port int) runningSSHD {
 			asked = net.JoinHostPort(laddr, strconv.Itoa(port))
-			return c.running, c.askErr
+			if c.running == nil {
+				return runningSSHD{offered: configuredKex(c.lines), took: c.took, err: c.askErr}
+			}
+			return runningSSHD{offered: c.running, took: c.took, err: c.askErr}
 		}
 		h := goodHost()
 		h.tsPeers = c.peers
 		st, err := ReadStatus(context.Background(), kexHost{statusHost{h, c.lines}, c.kex})
-		if only := strings.Contains(joined(c.lines), "SSHD_KEX=mlkem768x25519-sha256\n") || strings.Contains(joined(c.lines), "SSHD_KEX=mlkem768x25519-sha256,sntrup761x25519-sha512\n"); only != (asked != "") {
-			t.Errorf("%s: asked the running sshd at %q", name, asked)
+		if asked == "" {
+			t.Errorf("%s: the running sshd was not asked", name)
 		}
 		if err != nil || !st.OK {
 			t.Fatalf("%s: post-quantum advice made a problem: %v %q", name, err, st.Problems)
@@ -237,9 +246,12 @@ func TestStatusPostQuantum(t *testing.T) {
 	}
 	// On the server itself there is no connection to report, and --json
 	// keeps an empty list.
+	askSSHD = func(context.Context, remote.Host, string, int) runningSSHD {
+		return runningSSHD{offered: strings.Split(openSSH10Kex, ",")}
+	}
 	st, _ := ReadStatus(context.Background(), statusHost{goodHost(), append(lockedDown(), "SSHD_KEX="+openSSH10Kex)})
 	data, _ := json.Marshal(st)
-	if st.PostQuantum.Connection != "" || strings.Contains(st.Text(), "this connection") || !strings.Contains(string(data), `"sshd":"offered"`) || !strings.Contains(string(data), `"notes":[]`) {
+	if st.PostQuantum.Connection != "" || strings.Contains(st.Text(), "this connection") || !strings.Contains(string(data), `"sshd":"offered"`) || !strings.Contains(string(data), `"sshd_source":"running"`) || !strings.Contains(string(data), `"notes":[]`) {
 		t.Fatalf("local status: %s\n%s", data, st.Text())
 	}
 }
@@ -270,16 +282,50 @@ func TestPostQuantumTailscaleUnknown(t *testing.T) {
 		"no answer":  {want: "which devices used it is unknown (`tailscale status` did not answer)"},
 		"no devices": {ts: &remote.TSStatus{}, want: "none connected lately"},
 	} {
-		pq := readPostQuantum(s, c.ts, "")
+		pq := readPostQuantum(s, runningSSHD{}, c.ts, "")
 		var text []string
 		pq.lines(func(_, v string) { text = append(text, v) }, false)
 		if got := strings.Join(text, "\n"); !strings.Contains(got, c.want) || pq.TailscalePeersUnknown != (c.ts == nil) {
 			t.Errorf("%s: %q, unknown %v", name, got, pq.TailscalePeersUnknown)
 		}
 	}
-	if pq := readPostQuantum(&remote.State{}, nil, ""); pq.TailscalePeersUnknown {
+	if pq := readPostQuantum(&remote.State{}, runningSSHD{}, nil, ""); pq.TailscalePeersUnknown {
 		t.Error("devices unknown without Tailscale")
 	}
 }
 
-func joined(lines []string) string { return strings.Join(lines, "\n") + "\n" }
+// configuredKex is the SSHD_KEX list of state lines.
+func configuredKex(lines []string) []string {
+	for _, l := range lines {
+		if v, ok := strings.CutPrefix(l, "SSHD_KEX="); ok {
+			return strings.Split(v, ",")
+		}
+	}
+	return nil
+}
+
+// The tunnel line tells a requirement in effect from one that is only in
+// the unit, and says when cloudflared is stopped or could not be checked.
+func TestPostQuantumTunnelRunning(t *testing.T) {
+	for running, want := range map[string]string{
+		"yes":     "post-quantum key exchange required",
+		"no":      "post-quantum key exchange required by its unit, not yet by the running cloudflared",
+		"stopped": "post-quantum key exchange required by its unit; cloudflared is not running",
+		"":        "post-quantum key exchange required by its unit; the running cloudflared could not be checked",
+	} {
+		s := &remote.State{TunnelUnit: true, TunnelPQ: true, TunnelPQRunning: running, Cloudflared: "2026.12.0"}
+		pq := readPostQuantum(s, runningSSHD{}, nil, "")
+		var got string
+		pq.lines(func(_, v string) {
+			if strings.HasPrefix(v, "Tunnel:") {
+				got = v
+			}
+		}, true)
+		if got != "Tunnel: cloudflared 2026.12.0, "+want {
+			t.Errorf("%q: %q", running, got)
+		}
+		if advised := len(pq.Notes) > 0 && strings.Contains(pq.Notes[0], "started without that"); advised != (running == "no") {
+			t.Errorf("%q: notes %q", running, pq.Notes)
+		}
+	}
+}
