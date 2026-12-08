@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -58,11 +59,14 @@ func classicalKex() []string {
 // errKexDone ends a probe once its key exchange has worked.
 var errKexDone = errors.New("key exchange completed")
 
-// AcceptsClassicalKex reports whether the SSH server at addr completes a key
-// exchange without a post-quantum part, by offering it nothing else. It
-// asks the running daemon, whatever its configuration files say. The probe
-// stops before the host key is checked; nothing is authenticated.
-func AcceptsClassicalKex(ctx context.Context, addr string) (bool, error) {
+// ClassicalKex names a key exchange without a post-quantum part that the
+// SSH server at addr takes, or returns "" when it takes none. It asks the
+// running daemon, whatever its configuration files say: a handshake offers
+// it every classical key exchange this package speaks, and when none of
+// them is taken, the list the server advertised shows any that this
+// package does not speak, such as diffie-hellman-group18-sha512. The
+// probe stops before the host key is checked; nothing is authenticated.
+func ClassicalKex(ctx context.Context, addr string) (string, error) {
 	cfg := &ssh.ClientConfig{
 		User:            "secure-setup-probe",
 		Config:          ssh.Config{KeyExchanges: classicalKex()},
@@ -72,7 +76,7 @@ func AcceptsClassicalKex(ctx context.Context, addr string) (bool, error) {
 	d := net.Dialer{Timeout: dialTimeout}
 	nc, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return false, fmt.Errorf("connect to %s: %w", addr, err)
+		return "", fmt.Errorf("connect to %s: %w", addr, err)
 	}
 	defer nc.Close()
 	_ = nc.SetDeadline(time.Now().Add(dialTimeout))
@@ -83,13 +87,26 @@ func AcceptsClassicalKex(ctx context.Context, addr string) (bool, error) {
 	switch {
 	case err == nil: // the callback always fails; just in case
 		sc.Close()
-		return true, nil
+		return "a classical key exchange", nil
 	case errors.Is(err, errKexDone):
-		return true, nil
+		return "a classical key exchange", nil
 	case errors.As(err, &neg) && neg.What == "key exchange":
-		return false, nil
+		// On the client side, RequestedAlgorithms is the server's list.
+		for _, k := range neg.RequestedAlgorithms {
+			if !IsPostQuantumKex(k) && !kexMarker(k) {
+				return k, nil
+			}
+		}
+		return "", nil
 	case ctx.Err() != nil:
-		return false, ctx.Err()
+		return "", ctx.Err()
 	}
-	return false, fmt.Errorf("ssh handshake with %s: %w", addr, err)
+	return "", fmt.Errorf("ssh handshake with %s: %w", addr, err)
+}
+
+// kexMarker reports whether name is one of the protocol extensions that
+// ride along in the key exchange list (RFC 8308, OpenSSH's strict KEX)
+// rather than a key exchange.
+func kexMarker(name string) bool {
+	return strings.HasPrefix(name, "ext-info-") || strings.HasPrefix(name, "kex-strict-")
 }

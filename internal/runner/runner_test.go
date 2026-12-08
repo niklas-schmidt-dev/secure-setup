@@ -700,27 +700,27 @@ func (h sshdHost) WriteFile(_ context.Context, path string, _ []byte, _ string) 
 // the hardening. So does an interruption before the check is done, with a
 // context of its own.
 func TestVerifyHardeningAsksRunningSSHD(t *testing.T) {
-	defer func(f func(context.Context, string) (bool, error)) { acceptsClassicalKex = f }(acceptsClassicalKex)
+	defer func(f func(context.Context, string) (string, error)) { classicalKexOf = f }(classicalKexOf)
 	p := plan.Default()
 	p.PostQuantumOnly = true
 	for name, c := range map[string]struct {
-		accepts bool
-		err     error
-		cancel  bool
-		want    string // "" for success
+		takes  string
+		err    error
+		cancel bool
+		want   string // "" for success
 	}{
 		"refused":        {},
-		"still accepted": {accepts: true, want: "still completes a key exchange without a post-quantum part"},
+		"still accepted": {takes: "diffie-hellman-group18-sha512", want: "still takes diffie-hellman-group18-sha512, which has no post-quantum part"},
 		"no answer":      {err: errors.New("connection refused"), want: "connection refused"},
 		"interrupted":    {cancel: true, want: context.Canceled.Error()},
 	} {
 		var probed string
-		acceptsClassicalKex = func(ctx context.Context, addr string) (bool, error) {
+		classicalKexOf = func(ctx context.Context, addr string) (string, error) {
 			probed = addr
 			if ctx.Err() != nil {
-				return false, ctx.Err()
+				return "", ctx.Err()
 			}
-			return c.accepts, c.err
+			return c.takes, c.err
 		}
 		var scripts, writes, logs []string
 		h := sshdHost{scriptHost: scriptHost{scripts: &scripts}, writes: &writes}

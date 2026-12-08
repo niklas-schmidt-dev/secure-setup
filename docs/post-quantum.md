@@ -101,8 +101,9 @@ secure-setup itself and current OpenSSH clients could not log in any more,
 so the run refuses. After the reload, a run over SSH logs in again with a
 new connection. Every run then checks sshd's effective list and asks the
 running sshd for a handshake with classical key exchange only, which must be
-refused: a `KexAlgorithms` option on sshd's command line outranks the
-drop-in. If a classical key exchange still works, the change is reverted.
+refused, and the key exchanges that sshd advertises must all be hybrids: a
+`KexAlgorithms` option on sshd's command line outranks the drop-in. If a
+classical key exchange still works, the change is reverted.
 The Cloudflare Tunnel token is only sent over a post-quantum session.
 
 Before you turn it on, check every client that logs in: deploy tools, CI

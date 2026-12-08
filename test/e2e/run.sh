@@ -126,7 +126,7 @@ ssh_cli() { d exec "$cli" ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o Us
 if [ "$pq" = 1 ]; then
 	grep -q "key exchange mlkem768x25519-sha256: post-quantum" /tmp/e2e-run1.log || fail "run 1 did not report its post-quantum key exchange"
 	grep -q "sshd's effective policy: post-quantum key exchange only" /tmp/e2e-run1.log || fail "run 1 did not verify that sshd accepts post-quantum key exchange only"
-	grep -q "a handshake that offers only classical key exchange is refused" /tmp/e2e-run1.log || fail "run 1 did not ask the running sshd for a classical key exchange"
+	grep -q "the running sshd takes no classical key exchange (checked with a handshake)" /tmp/e2e-run1.log || fail "run 1 did not ask the running sshd for a classical key exchange"
 	kex=$(d exec "$srv" sh -c 'sshd -T' | awk 'tolower($1)=="kexalgorithms"{print $2}')
 	case ",$kex," in *,curve25519-sha256,* | *ecdh-sha2* | *diffie-hellman*) fail "sshd still offers classical key exchange: $kex" ;; esac
 	# A client that knows classical key exchange only is refused; the

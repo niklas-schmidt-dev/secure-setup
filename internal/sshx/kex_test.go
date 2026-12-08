@@ -2,6 +2,8 @@ package sshx
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,22 +49,22 @@ func TestKeyExchangeReported(t *testing.T) {
 // The probe asks the running server: one that still takes a classical key
 // exchange is caught, one limited to hybrids is not, and a server that is
 // not there is an error rather than a pass.
-func TestAcceptsClassicalKex(t *testing.T) {
+func TestClassicalKex(t *testing.T) {
 	key := newSigner(t)
 	for name, c := range map[string]struct {
 		server []string
-		want   bool
+		want   string
 	}{
-		"x/crypto's defaults": {want: true},
-		"classical only":      {server: []string{ssh.KeyExchangeCurve25519}, want: true},
+		"x/crypto's defaults": {want: "a classical key exchange"},
+		"classical only":      {server: []string{ssh.KeyExchangeCurve25519}, want: "a classical key exchange"},
 		"ML-KEM only":         {server: []string{ssh.KeyExchangeMLKEM768X25519}},
 	} {
 		srv := startServerWith(t, func(cfg *ssh.ServerConfig) { cfg.KeyExchanges = c.server }, key)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		got, err := AcceptsClassicalKex(ctx, srv.addr)
+		got, err := ClassicalKex(ctx, srv.addr)
 		cancel()
 		if err != nil || got != c.want {
-			t.Errorf("%s: accepts classical %v, %v; want %v", name, got, err, c.want)
+			t.Errorf("%s: %q, %v; want %q", name, got, err, c.want)
 		}
 	}
 	for _, k := range classicalKex() {
@@ -76,9 +78,66 @@ func TestAcceptsClassicalKex(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 	ln.Close()
-	if _, err := AcceptsClassicalKex(context.Background(), addr); err == nil {
+	if _, err := ClassicalKex(context.Background(), addr); err == nil {
 		t.Fatal("no error without a server")
 	}
+}
+
+// A classical key exchange that this package cannot speak is still found
+// in the list the server advertises; protocol markers there are not key
+// exchanges.
+func TestClassicalKexAdvertised(t *testing.T) {
+	for name, c := range map[string]struct {
+		kex  []string
+		want string
+	}{
+		"group18 next to ML-KEM": {kex: []string{"mlkem768x25519-sha256", "diffie-hellman-group18-sha512", "ext-info-s"}, want: "diffie-hellman-group18-sha512"},
+		"hybrids and markers":    {kex: []string{"mlkem768x25519-sha256", "sntrup761x25519-sha512", "ext-info-s", "kex-strict-s-v00@openssh.com"}},
+	} {
+		got, err := ClassicalKex(context.Background(), kexInitServer(t, c.kex))
+		if err != nil || got != c.want {
+			t.Errorf("%s: %q, %v; want %q", name, got, err, c.want)
+		}
+	}
+}
+
+// kexInitServer answers one connection with a version line and a KEXINIT
+// that advertises kex, as an OpenSSH with algorithms this package lacks
+// would.
+func kexInitServer(t *testing.T, kex []string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Write([]byte("SSH-2.0-OpenSSH_10.0\r\n"))
+		payload := []byte{20} // SSH_MSG_KEXINIT
+		payload = append(payload, make([]byte, 16)...)
+		lists := []string{strings.Join(kex, ","), "ssh-ed25519", "aes128-ctr", "aes128-ctr", "hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""}
+		for _, l := range lists {
+			payload = binary.BigEndian.AppendUint32(payload, uint32(len(l)))
+			payload = append(payload, l...)
+		}
+		payload = append(payload, 0, 0, 0, 0, 0) // first_kex_packet_follows, reserved
+		pad := 8 - (5+len(payload))%8
+		if pad < 4 {
+			pad += 8
+		}
+		pkt := binary.BigEndian.AppendUint32(nil, uint32(1+len(payload)+pad))
+		pkt = append(pkt, byte(pad))
+		pkt = append(pkt, payload...)
+		pkt = append(pkt, make([]byte, pad)...)
+		_, _ = c.Write(pkt)
+		_, _ = io.Copy(io.Discard, c)
+	}()
+	return ln.Addr().String()
 }
 
 func TestIsPostQuantumKex(t *testing.T) {
