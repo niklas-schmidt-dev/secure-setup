@@ -76,7 +76,7 @@ apt-get install -y -q -o DPkg::Lock::Timeout=300 cloudflared`
 	default:
 		return fmt.Errorf("no cloudflared package for %s here; install cloudflared yourself and run again", orNone(f.PkgMgr))
 	}
-	if err := c.Script(ctx, script+"\necho \"installed $(cloudflared --version)\"", onLine); err != nil {
+	if err := c.Script(ctx, script+"\n"+waitSystemctl+"echo \"installed $(cloudflared --version)\"", onLine); err != nil {
 		return fmt.Errorf("install cloudflared: %w", err)
 	}
 	return nil
