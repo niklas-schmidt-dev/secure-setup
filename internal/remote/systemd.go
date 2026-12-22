@@ -11,12 +11,11 @@ package remote
 // tell from "this unit is not active": the run then stops halfway, or goes on
 // with a wrong picture of the server. One answer is enough: on Ubuntu 26.04,
 // none of 77 re-executions refused systemctl again after the first answer.
-const waitSystemctl = `if [ -d /run/systemd/system ]; then
-	ss_tries=0
-	until ss_err=$(systemctl show -p Version 2>&1 >/dev/null); do
-		ss_tries=$((ss_tries + 1))
-		if [ "$ss_tries" -ge 60 ]; then echo "systemd does not answer systemctl: $ss_err" >&2; exit 1; fi
-		sleep 1
-	done
+//
+// timeout bounds the whole wait: a systemctl that is let in but gets no
+// answer would otherwise sit out its own, longer timeout on every try.
+const waitSystemctl = `if [ -d /run/systemd/system ] && ! timeout 60 sh -c 'until systemctl show -p Version >/dev/null 2>&1; do sleep 1; done'; then
+	echo "systemd has not answered systemctl for a minute: $(timeout 5 systemctl show -p Version 2>&1 >/dev/null || true)" >&2
+	exit 1
 fi
 `
