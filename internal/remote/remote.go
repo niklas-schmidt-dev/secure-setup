@@ -84,7 +84,7 @@ type Facts struct {
 	aptUpdated bool
 }
 
-const detectScript = `
+const detectScript = waitSystemctl + `
 if [ -r /etc/os-release ]; then . /etc/os-release; fi
 printf 'ID=%s\n' "${ID:-}"
 printf 'ID_LIKE=%s\n' "${ID_LIKE:-}"
@@ -250,9 +250,9 @@ func publicAddr(a netip.Addr) bool {
 	return a.IsGlobalUnicast() && !a.IsPrivate() && !sharedSpace.Contains(a)
 }
 
-// InstallPackages installs packages with the detected package manager.
 // UpdateSystem installs pending package updates (apt-get upgrade, dnf
-// upgrade, ...). It reports whether a reboot is needed to finish them.
+// upgrade, ...) and waits until systemctl answers again. It reports whether a
+// reboot is needed to finish them.
 func UpdateSystem(ctx context.Context, c Host, f *Facts, onLine func(string)) (reboot bool, err error) {
 	var script string
 	switch f.PkgMgr {
@@ -272,7 +272,7 @@ func UpdateSystem(ctx context.Context, c Host, f *Facts, onLine func(string)) (r
 	default:
 		return false, fmt.Errorf("no supported package manager found (need apt-get, dnf, yum, pacman or zypper)")
 	}
-	script += "\nif [ -f /var/run/reboot-required ] || { command -v needs-restarting >/dev/null 2>&1 && ! needs-restarting -r >/dev/null 2>&1; }; then echo REBOOT_REQUIRED; fi\n"
+	script += "\n" + waitSystemctl + "if [ -f /var/run/reboot-required ] || { command -v needs-restarting >/dev/null 2>&1 && ! needs-restarting -r >/dev/null 2>&1; }; then echo REBOOT_REQUIRED; fi\n"
 	err = c.Script(ctx, script, func(line string) {
 		if line == "REBOOT_REQUIRED" {
 			reboot = true
@@ -289,6 +289,8 @@ func UpdateSystem(ctx context.Context, c Host, f *Facts, onLine func(string)) (r
 	return reboot, nil
 }
 
+// InstallPackages installs packages with the detected package manager and
+// waits until systemctl answers again.
 func InstallPackages(ctx context.Context, c Host, f *Facts, onLine func(string), pkgs ...string) error {
 	if len(pkgs) == 0 {
 		return nil
@@ -316,7 +318,7 @@ func InstallPackages(ctx context.Context, c Host, f *Facts, onLine func(string),
 	default:
 		return fmt.Errorf("no supported package manager found (need apt-get, dnf, yum, pacman or zypper)")
 	}
-	if err := c.Script(ctx, script, onLine); err != nil {
+	if err := c.Script(ctx, script+"\n"+waitSystemctl, onLine); err != nil {
 		return fmt.Errorf("install %s: %w", list, err)
 	}
 	if f.PkgMgr == "apt-get" {

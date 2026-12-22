@@ -144,7 +144,7 @@ else
 	sh "$tmp"
 	rm -f "$tmp"
 fi
-systemctl enable --now tailscaled
+` + waitSystemctl + `systemctl enable --now tailscaled
 echo "tailscaled: $(systemctl is-active tailscaled)"
 `
 
